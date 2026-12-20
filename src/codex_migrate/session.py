@@ -23,6 +23,9 @@ class SessionInfo:
     updated: str | None = None
     model: str | None = None
     model_provider: str | None = None
+    reasoning_effort: str | None = None
+    imported: bool = False
+    import_provider: str | None = None
     rollout_size: int = 0
     turn_status: str = "unknown"
     writer_lock: bool = False
@@ -108,6 +111,9 @@ def inspect_session(
         updated=scan.updated,
         model=scan.model,
         model_provider=scan.model_provider,
+        reasoning_effort=scan.reasoning_effort,
+        imported=scan.imported,
+        import_provider=scan.import_provider,
         rollout_size=sum(item.path.stat().st_size for item in rollouts),
         turn_status=scan.turn_status,
         writer_lock=writer_lock,

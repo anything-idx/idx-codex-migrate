@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -96,6 +97,61 @@ api_key = "synthetic"
             any(map(matches, self.model.requests)), [str(x)[-500:] for x in self.model.requests]
         )
         self.model.requests.clear()
+
+    def check_openai_resume(self, source, dest, home, warm):
+        (home / "config.toml").write_text(
+            'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n'
+        )
+        if warm:
+            with AppServer(home, self.cwd) as server:
+                server.call("thread/list", limit=1)
+        cli = Path(__file__).resolve().parents[2] / "codex-migrate"
+
+        def call(*args):
+            return json.loads(self.invoke(["python3", "-B", str(cli), *args]))
+
+        expected = ("openai", "gpt-6.3-astra", "high")
+
+        def check_index():
+            with sqlite3.connect(home / "state_5.sqlite") as db:
+                row = db.execute(
+                    "SELECT model_provider, model, reasoning_effort FROM threads WHERE id = ?",
+                    (self.uuid,),
+                ).fetchone()
+            self.assertEqual(row, expected)
+
+        result = call(source, dest, self.uuid, "--apply")
+        self.assertEqual(result["status"], "INTEGRITY_VERIFIED")
+        check_index()
+        self.assertEqual(call("verify", dest, self.uuid)["status"], "INTEGRITY_VERIFIED")
+        for rebuild in (False, True):
+            if rebuild:
+                with sqlite3.connect(home / "state_5.sqlite") as db:
+                    db.execute("DELETE FROM threads WHERE id = ?", (self.uuid,))
+            with AppServer(home, self.cwd) as server:
+                result = server.call("thread/resume", threadId=self.uuid)
+                for obj in (result, result["thread"]):
+                    self.assertFalse(obj.get("providerError"))
+                    self.assertEqual(
+                        (obj["modelProvider"], obj["model"], obj["reasoningEffort"]), expected
+                    )
+                self.assertEqual(len(server.turns(self.uuid)), 1)
+            check_index()
+        info = call("inspect", dest, self.uuid)
+        self.assertEqual(
+            (info["model_provider"], info["model"], info["reasoning_effort"]), expected
+        )
+        self.assertEqual(call("verify", dest, self.uuid)["status"], "INTEGRITY_VERIFIED")
+
+    def test_openai_grok_initialized_home(self):
+        self.uuid = str(uuid.uuid4())
+        self.ask_grok("origin grok", new=True)
+        self.check_openai_resume("grok", "codex", self.codex, warm=True)
+
+    def test_openai_claude_fresh_home(self):
+        self.uuid = str(uuid.uuid4())
+        self.ask_claude(self.claude, "seed from claude", new=True)
+        self.check_openai_resume("claude", "codex2", self.codex2, warm=False)
 
     def test_mixed_round_trip(self):
         with AppServer(self.codex, self.cwd) as server:

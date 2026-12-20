@@ -1,7 +1,7 @@
 # Test report
 
-Date: 2026-12-20
-Tool: codex-migrate 0.6.0
+Date: 2026-12-20 to 2026-12-21
+Tool: codex-migrate 0.6.1
 
 ## Commands
 
@@ -16,13 +16,15 @@ The first command runs synthetic tests with temporary homes and skips the native
 
 | Suite | Tests | Result |
 |---|---|---|
-| Unit and CLI | 145 | Passed |
+| Unit and CLI | 153 | Passed |
 | Native Codex | 16 | Passed |
-| Native mixed profiles | 4 | Passed |
+| Native mixed profiles | 6 | Passed |
 
 ## Mixed resume checks
 
-The harness inspects ordered message content in requests received by the mock model. It uses Codex 0.179.0, Claude Code 2.1.353 and Grok Build 2.0.25.
+Two tests use the built-in Codex `openai` provider with `gpt-6.3-astra` and `high` in the destination config. Grok targets a previously initialized home and Claude targets a fresh second home. Both exercise CLI apply and verify, direct app-server `thread/resume`, inspection and a second verify. They check the three values in SQLite before and after resume and in both the response and the returned thread. They also delete the test row and resume again so Codex must rebuild the metadata from the rollout alone. No OpenAI turn is submitted.
+
+The other mixed tests inspect ordered message content in requests received by the mock model. The harness uses Codex 0.179.0, Claude Code 2.1.353 and Grok Build 2.0.25.
 
 | Route | Checked |
 |---|---|
@@ -33,7 +35,7 @@ The harness inspects ordered message content in requests received by the mock mo
 
 Synthetic cases also cover six repeated mixed loops, branch selection, interrupted replies, two-file rollback after a forced kill, pending WALs, stale backups, changed sources, divergent native tool records and rejected paths.
 
-A separate synthetic stress run transferred 2,002 messages from Codex A through Claude and Grok to Codex B. It compared every role and text at each hop, including Unicode, repeated replies and embedded Markdown headings, then rolled back the last import and checked that no destination rollout remained.
+A separate 0.6.0 synthetic stress run transferred 2,002 messages from Codex A through Claude and Grok to Codex B. It compared every role and text at each hop, including Unicode, repeated replies and embedded Markdown headings, then rolled back the last import and checked that no destination rollout remained.
 
 ## Native resume checks
 

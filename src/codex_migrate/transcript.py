@@ -3,13 +3,18 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
 from .errors import IntegrityError, UnsupportedError
 from .rollout import open_rollout
 from .security import UUID_RE
 from .session import SessionInfo
+
+if TYPE_CHECKING:
+    from .codex_import import Model
 
 
 @dataclass(frozen=True)
@@ -105,7 +110,7 @@ def append_records(path: Path, items) -> None:
         new = out.tell() == 0
         for record in items:
             if new:
-                record["codex_migrate_import_id"] = str(uuid4())
+                record.setdefault("codex_migrate_import_id", str(uuid4()))
                 new = False
             out.write(
                 json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
@@ -156,7 +161,27 @@ def read_codex(info: SessionInfo, path: Path) -> Transcript:
     return transcript
 
 
-def codex_records(source: Transcript, current: Transcript | None):
+def legacy_marker(current: Transcript) -> str:
+    original = records(current.path)
+    header = next(original)
+    marker = header.pop("codex_migrate_import_id", None)
+    expected = codex_records(current, None, None)
+    if (
+        not isinstance(marker, str)
+        or not UUID_RE.fullmatch(marker)
+        or header != next(expected)
+        or any(a != b for a, b in zip_longest(original, expected))
+    ):
+        raise UnsupportedError("cannot safely repair a modified Codex import")
+    return marker
+
+
+def codex_records(
+    source: Transcript,
+    current: Transcript | None,
+    settings: Model | None,
+    marker: str | None = None,
+):
     info = source.info
     ordinal = current.ordinal if current else 0
 
@@ -167,7 +192,7 @@ def codex_records(source: Transcript, current: Transcript | None):
 
     if not current:
         stamp = info.created or source.messages[0].timestamp
-        yield emit(
+        header = emit(
             "session_meta",
             dict(
                 id=info.uuid,
@@ -179,6 +204,11 @@ def codex_records(source: Transcript, current: Transcript | None):
                 source="cli",
             ),
         )
+        if settings:
+            header["payload"].update(model_provider=settings.provider, history_mode="legacy")
+        if marker:
+            header["codex_migrate_import_id"] = marker
+        yield header
     start = len(current.messages) if current else 0
     for i in range(start, len(source.messages)):
         msg = source.messages[i]
@@ -188,6 +218,18 @@ def codex_records(source: Transcript, current: Transcript | None):
         if i == start or user:
             turn = source.identifier(i, "turn")
             yield emit("event_msg", dict(type="task_started", turn_id=turn, started_at=ms // 1000))
+            if settings:
+                yield emit(
+                    "turn_context",
+                    dict(
+                        turn_id=turn,
+                        cwd=info.cwd,
+                        model=settings.model,
+                        effort=settings.effort,
+                        approval_policy="on-request",
+                        sandbox_policy={"type": "read-only"},
+                    ),
+                )
         mid = source.identifier(i, "message")
         content = dict(type="input_text" if user else "output_text", text=msg.text)
         yield emit("response_item", dict(type="message", id=mid, role=msg.role, content=[content]))

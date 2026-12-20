@@ -1,6 +1,6 @@
 # codex-migrate
 
-Version `0.6.0` transfers a local session between Codex, Claude Code and Grok Build profiles on one machine. The UUID stays the same. Resume in the destination, do more work, then migrate back or continue in another profile.
+Version `0.6.1` transfers a local session between Codex, Claude Code and Grok Build profiles on one machine. The UUID stays the same. Resume in the destination, do more work, then migrate back or continue in another profile.
 
 | Route | What travels |
 |---|---|
@@ -12,6 +12,12 @@ Version `0.6.0` transfers a local session between Codex, Claude Code and Grok Bu
 The native rows apply to copies with a shared file history. A session can also travel from Codex A through Claude to Codex B and back to Codex A. When the two profiles have independent import origins, the tool checks the visible conversation and preserves each profile's local records. The same rule applies to two Claude homes. See the [compatibility matrix](docs/COMPATIBILITY.md) for branch restrictions.
 
 A mixed transfer writes a native session at the destination. On return it adds only the new messages to that profile's existing session. Earlier native records stay in place. Tool calls and results, attachments, hidden reasoning, account details, system prompts, permissions, checkpoints and subagent files do not transfer between formats. Important results that appear only in tool output should be summarized in the conversation first. Text in messages may itself contain sensitive data.
+
+## Imports into Codex
+
+Set an explicit top-level `model` in the destination home's `config.toml`. New Grok and Claude imports use that model, `model_reasoning_effort` when configured, and `model_provider` (Codex defaults to `openai`). A custom provider needs a matching `[model_providers.NAME]` table. Existing sessions keep their local settings. Python 3.10 needs `tomli` for this route.
+
+For an untouched 0.6.0 import that fails with an empty provider, close the session and repeat the original migration with `--dry-run`, then `--apply`. A repair is shown as `FAST_FORWARD` with a warning even when no messages were added. The tool checks the old writer's exact record structure and refuses to rewrite a modified or referenced history. The backup and rollback include the previous thread settings.
 
 ## Round trip
 
@@ -79,7 +85,7 @@ Migration checks the CLI versions for the selected tools. The tested releases ar
 - Forks and reverted sessions with a missing history segment
 - Two Codex profiles that share one database through `sqlite_home`
 
-A successful apply is `INTEGRITY_VERIFIED`. It means that the files are complete and identical. The tool does not run native resume itself.
+A successful apply reports `INTEGRITY_VERIFIED` after checking the published hashes. Mixed transfers also check the ordered conversation. New Codex imports check the rollout provider, model and effort against the destination configuration and the thread index. The separate `verify` command checks readability and compares imported Codex metadata with SQLite. Neither command runs a native resume or tests model access.
 
 ## Commands
 

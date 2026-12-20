@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import __version__, bridge, stores
+from . import __version__, bridge, codex_import, stores
 from .codex_state import copy_history, drop_stale_history, select_rollout
 from .compatibility import detect_codex_version, session_version_issue, version_issue
 from .discovery import find_session, index_rollouts, load_session
@@ -209,6 +209,7 @@ def _new_manifest(plan: dict) -> dict:
         "rollouts": [item for item in plan["files"] if item["action"] != "keep"],
         "selected_rollout": plan["selected_rollout"],
         "pointer_changed": False,
+        "codex_index": plan.get("codex_index"),
         "created_files": [],
         "updated_files": [],
         "backup_references": [],
@@ -319,8 +320,9 @@ def _execute(paths: RuntimePaths, plan: dict, directory: Path | None = None) -> 
     route = f"{plan['source_profile']}->{plan['destination_profile']}"
     append_log(paths, f"migration {migration_id} started {route} {plan['session_uuid']}")
     try:
-        _transfer(paths, manifest, plan["history_copies"], directory)
-        _verify_files(manifest)
+        with codex_import.index_change(manifest, directory):
+            _transfer(paths, manifest, plan["history_copies"], directory)
+            _verify_files(manifest)
         manifest["status"] = manifest["verification_status"] = VERIFIED
         save_manifest(paths, manifest)
     except BaseException as exc:
@@ -375,7 +377,10 @@ def apply_migration(
 def verify_destination(
     paths: RuntimePaths, profile_name: str, session_uuid: str, *, home_root: Path | None = None
 ) -> dict:
-    session = load_session(get_profile(paths, profile_name, home_root=home_root), session_uuid)
+    profile = get_profile(paths, profile_name, home_root=home_root)
+    session = load_session(profile, session_uuid)
+    if profile.tool == "codex" and session.imported:
+        codex_import.verify_import(Path(profile.home), session)
     verified = session.compatibility != UNSUPPORTED
     return {
         "status": VERIFIED if verified else "UNSUPPORTED",

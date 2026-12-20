@@ -34,6 +34,16 @@ class Bridge(Lab):
             binary = self.codex.parent / name
             binary.write_text(f"#!/bin/sh\necho {name} {version}\n")
             binary.chmod(0o700)
+        self.toml = self.home2 / "config.toml"
+        self.toml.write_text('model = "target"\nmodel_reasoning_effort = "high"\n')
+        self.state = self.home2 / "state_5.sqlite"
+        with sqlite3.connect(self.state) as db:
+            db.execute("""CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path, archived DEFAULT 0, model_provider, model,
+                reasoning_effort, cwd, title, source, created_at, updated_at, created_at_ms,
+                updated_at_ms, recency_at, recency_at_ms, sandbox_policy, approval_mode,
+                cli_version, originator, history_mode, has_user_event, first_user_message, preview
+            )""")
         self.source = self.add(title="xin chào 🪴\nline two")
         self.append(self.source, "original answer", "agent_message")
 
@@ -53,6 +63,157 @@ class Bridge(Lab):
             | extra,
         )
         return path
+
+    def index_row(self):
+        with sqlite3.connect(self.state) as db:
+            return db.execute(
+                "SELECT model_provider, model, reasoning_effort FROM threads WHERE id = ?",
+                (SESSION_A,),
+            ).fetchone()
+
+    def test_import_settings_and_index_rollback(self):
+        self.apply(dest="grok")
+        for source, expected in [
+            ("grok", ("openai", "target", "high")),
+            ("claude", ("local", "other", "low")),
+        ]:
+            if source == "claude":
+                self.apply(dest=source)
+                self.toml.write_text("""model = 'other'
+model_provider = "local"
+model_reasoning_effort = "low"
+[model_providers.local]
+name = "Local"
+base_url = "http://localhost"
+env_key = "NEVER_COPY_THIS"
+""")
+            result = self.apply(source, "codex2")
+            self.assertEqual(self.index_row(), expected)
+            content = Path(result["created_files"][0]).read_text()
+            for key in ("creator_account_id", "creator_user_id", "NEVER_COPY_THIS", "auth.json"):
+                self.assertNotIn(key, content + json.dumps(result))
+            meta, start, context, *_ = map(json.loads, content.splitlines())
+            self.assertEqual(meta["payload"]["model_provider"], expected[0])
+            self.assertEqual(context["type"], "turn_context")
+            ctx = context["payload"]
+            self.assertEqual(ctx["turn_id"], start["payload"]["turn_id"])
+            self.assertEqual((ctx["model"], ctx["effort"]), expected[1:])
+            verification = migration.verify_destination(self.paths, "codex2", SESSION_A)
+            self.assertEqual(verification["status"], "INTEGRITY_VERIFIED")
+            apply_rollback(self.paths, result["migration_id"])
+            self.assertIsNone(self.index_row())
+
+    def test_invalid_destination_model_does_not_publish(self):
+        self.apply(dest="claude")
+        self.toml.unlink()
+        self.assertEqual(self.plan("claude", "codex2")["status"], "UNSUPPORTED")
+        for text in (
+            "",
+            'model = " "',
+            "model = 1",
+            'model = "x"\nmodel_provider = ""',
+            'model = "x"\nmodel_provider = "unknown"',
+            'model = "missing',
+            '[model_providers.x]\nmodel = "nested"',
+        ):
+            self.toml.write_text(text)
+            self.assertEqual(self.plan("claude", "codex2")["status"], "UNSUPPORTED")
+            with self.assertRaises(UnsupportedError):
+                self.apply("claude", "codex2")
+        self.assertFalse(self.files(self.home2))
+        self.assertIsNone(self.index_row())
+
+    def test_verify_rejects_damaged_thread_and_rollback_refuses_changed_index(self):
+        self.apply(dest="grok")
+        result = self.apply("grok", "codex2")
+        with sqlite3.connect(self.state) as db:
+            db.execute("UPDATE threads SET model_provider = '', model = NULL")
+        with self.assertRaises(IntegrityError):
+            migration.verify_destination(self.paths, "codex2", SESSION_A)
+        self.assertEqual(plan_rollback(self.paths, result["migration_id"])["status"], "BLOCKED")
+        with self.assertRaises(BlockedError):
+            apply_rollback(self.paths, result["migration_id"])
+        self.assertTrue(self.files(self.home2))
+
+    def test_incomplete_writer_is_rejected_before_publishing(self):
+        self.apply(dest="grok")
+        writer = bridge.codex_records
+
+        def broken(*args):
+            for record in writer(*args):
+                if record["type"] == "session_meta":
+                    del record["payload"]["model_provider"]
+                yield record
+
+        with patch.object(bridge, "codex_records", broken), self.assertRaises(IntegrityError):
+            self.apply("grok", "codex2")
+        self.assertFalse(self.files(self.home2))
+        self.assertIsNone(self.index_row())
+
+    def test_import_interrupted_before_index_commit(self):
+        self.apply(dest="claude")
+        self.kill_at(migration, "_verify_files", lambda: self.apply("claude", "codex2"))
+        self.assertIsNone(self.index_row())
+        self.assertTrue(self.files(self.home2))
+        manifest = next(m for m in self.manifests() if m["destination_profile"] == "codex2")
+        apply_rollback(self.paths, manifest["migration_id"])
+        self.assertFalse(self.files(self.home2))
+        self.apply("claude", "codex2")
+        self.assertEqual(self.index_row(), ("openai", "target", "high"))
+
+    def test_import_fast_forward_keeps_local_settings(self):
+        self.apply(dest="claude")
+        self.apply("claude", "codex2")
+        self.toml.write_text('model = "different-default"')
+        path = self.files(self.home2)[0]
+        before = path.read_bytes()
+        self.add_claude("subsequent question")
+        result = self.apply("claude", "codex2")
+        self.assertTrue(path.read_bytes().startswith(before))
+        self.assertEqual(self.index_row(), ("openai", "target", "high"))
+        self.assertEqual(self.plan("codex2", "claude")["status"], "ALREADY_SYNCED")
+        apply_rollback(self.paths, result["migration_id"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.index_row(), ("openai", "target", "high"))
+
+    def test_import_rollback_rejects_mismatched_manifest_path(self):
+        self.apply(dest="claude")
+        result = self.apply("claude", "codex2")
+        migration_id = result["migration_id"]
+        file = self.paths.migration_dir / f"{migration_id}.json"
+        manifest = json.loads(file.read_text())
+        manifest["codex_index"]["selected"][0] = str(self.source)
+        file.write_text(json.dumps(manifest))
+        with self.assertRaises(IntegrityError):
+            apply_rollback(self.paths, migration_id)
+        self.assertEqual(self.index_row(), ("openai", "target", "high"))
+        self.assertTrue(self.files(self.home2))
+
+    def test_legacy_import_repair_is_reversible(self):
+        self.apply(dest="claude")
+        result = self.apply("claude", "codex2")
+        path = Path(result["created_files"][0])
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records = [r for r in records if r["type"] != "turn_context"]
+        for key in ("model_provider", "history_mode"):
+            del records[0]["payload"][key]
+        path.write_text(
+            "".join(json.dumps(r | dict(ordinal=i)) + "\n" for i, r in enumerate(records))
+        )
+        before = path.read_bytes()
+        with sqlite3.connect(self.state) as db:
+            db.execute(
+                "UPDATE threads SET model_provider = '', model = NULL, reasoning_effort = NULL"
+            )
+        with self.assertRaises(IntegrityError):
+            migration.verify_destination(self.paths, "codex2", SESSION_A)
+        self.assertEqual(self.plan("claude", "codex2")["status"], "FAST_FORWARD")
+        result = self.apply("claude", "codex2")
+        self.assertEqual(self.index_row(), ("openai", "target", "high"))
+        self.assertEqual(self.apply("claude", "codex2")["status"], "ALREADY_SYNCED")
+        apply_rollback(self.paths, result["migration_id"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.index_row(), ("", None, None))
 
     def test_all_routes_and_rollback(self):
         for dest in ("claude", "grok"):

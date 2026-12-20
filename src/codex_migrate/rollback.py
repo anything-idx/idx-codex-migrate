@@ -4,7 +4,7 @@ import os
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import claude
+from . import claude, codex_import
 from .codex_state import drop_stale_history, select_rollout, selected_rollout
 from .discovery import index_rollouts
 from .errors import BlockedError, IntegrityError
@@ -119,6 +119,10 @@ def _plan_file(
 
 
 def _pointer_problem(manifest: dict) -> str | None:
+    if manifest.get("codex_index"):
+        return codex_import.rollback_problem(
+            Path(manifest["destination_home"]), manifest["session_uuid"], manifest["codex_index"]
+        )
     if not manifest["pointer_changed"]:
         return None
     row = selected_rollout(Path(manifest["destination_home"]), manifest["session_uuid"])
@@ -225,12 +229,13 @@ def apply_rollback(paths: RuntimePaths, migration_id: str) -> dict:
         plan = _build_plan(paths, manifest, [])
         if plan["status"] != "READY":
             raise BlockedError("; ".join(plan["reasons"]))
-        if manifest["pointer_changed"]:
-            _undo_pointer(home, manifest)
-        for record in plan["files"]:
-            if record["action"] in CHANGING_ACTIONS:
-                _undo_file(home, record, codex)
-        _verify(plan, manifest)
+        with codex_import.index_change(manifest, undo=True):
+            if manifest["pointer_changed"]:
+                _undo_pointer(home, manifest)
+            for record in plan["files"]:
+                if record["action"] in CHANGING_ACTIONS:
+                    _undo_file(home, record, codex)
+            _verify(plan, manifest)
         manifest["status"] = ROLLED_BACK
         manifest["verification_status"] = "ROLLBACK_VERIFIED"
         save_manifest(paths, manifest)

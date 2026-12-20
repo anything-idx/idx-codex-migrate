@@ -20,6 +20,14 @@ The selected CLI versions must match the matrix. A third tool can be absent. Pro
 - An import into an empty Codex or Claude profile gets a new local import marker and retains the original session UUID. Single-rollout Codex conflicts and Claude histories with different import origins use the text comparison. Matching native origins keep their stricter native history checks.
 - The destination may compact long histories when resumed. The conversion step makes no model requests and cannot guarantee how much a provider retains in a context window.
 
+### Mixed imports into Codex 0.179.0
+
+A direct UUID resume on an initialized home can [rebuild a missing index row with an empty provider](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/rollout/src/state_db.rs#L614-L629). The [resume path](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4612-L4639) can then select that saved value. In a fresh home the initial backfill may supply a default, masking a missing header.
+
+New imports write `session_meta.model_provider` and `turn_context.model` with optional `effort`, following [Codex metadata extraction](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/state/src/extract.rs#L117-L182). The [default provider](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/config/mod.rs#L4376-L4380) is `openai` when omitted. The writer uses `legacy` history for a self-contained rollout. Both `legacy` and `paginated` passed the direct resume check. A synthetic `thread_settings_applied` snapshot is unnecessary and could override destination permissions.
+
+The importer reads the home configuration. It does not resolve command-line, managed policy or per-project overrides. The SQLite directory for mixed imports must be inside that profile. Direct `thread/resume` with the built-in `openai` provider was tested offline on initialized and fresh homes without submitting a model request.
+
 ### Evidence
 
 The [Codex CLI documentation](https://developers.openai.com/codex/cli/features/) covers session continuation. Anthropic documents [Claude Code session persistence](https://code.claude.com/docs/en/how-claude-code-works) and [profile environment variables](https://code.claude.com/docs/en/env-vars). The [Grok Build guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/01-getting-started.md) describes UUID resume. The bundled Grok guide also describes a legacy `sessions/<encoded-cwd>` store. Storage decisions here follow the files the installed binaries produced and the history they actually submitted to a local mock model. These private formats can change between releases.

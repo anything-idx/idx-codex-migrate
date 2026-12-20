@@ -162,6 +162,9 @@ class RolloutScan:
     updated: str | None = None
     model: str | None = None
     model_provider: str | None = None
+    reasoning_effort: str | None = None
+    imported: bool = False
+    import_provider: str | None = None
     cli_version: str | None = None
     history_mode: str | None = None
     account_scoped: bool | None = None
@@ -180,6 +183,7 @@ class RolloutScan:
             self._read_meta(item, payload)
         elif kind == "turn_context":
             self.model = payload.get("model") or self.model
+            self.reasoning_effort = payload.get("effort")
             self.model_provider = payload.get("model_provider") or self.model_provider
             self.cwd = payload.get("cwd") or self.cwd
         elif kind in ("compacted", "compaction"):
@@ -199,6 +203,9 @@ class RolloutScan:
         self.cwd = payload.get("cwd")
         self.created = payload.get("timestamp") or item.get("timestamp")
         self.model_provider = payload.get("model_provider")
+        self.imported = payload.get("originator") == "codex-migrate"
+        if self.imported:
+            self.import_provider = self.model_provider
         self.cli_version = payload.get("cli_version")
         self.history_mode = payload.get("history_mode")
         self.account_scoped = payload.get("account_scoped")
@@ -209,7 +216,12 @@ class RolloutScan:
 
     def _read_event(self, payload: dict) -> None:
         kind = payload.get("type")
-        if kind in TURN_EVENTS:
+        if kind == SETTINGS_EVENT:
+            settings = _mapping(payload.get("thread_settings"))
+            self.model = settings.get("model") or self.model
+            self.model_provider = settings.get("model_provider_id") or self.model_provider
+            self.reasoning_effort = settings.get("reasoning_effort", self.reasoning_effort)
+        elif kind in TURN_EVENTS:
             self.turn_status = TURN_EVENTS[kind]
         elif self.title is None and kind == "user_message":
             self.title = _first_line(payload.get("message"))
@@ -225,7 +237,10 @@ def _needs_parsing(kind: str, event: str, has_title: bool) -> bool:
     if kind in PARSED_RECORDS:
         return True
     return kind == "event_msg" and (
-        event in TURN_EVENTS or not event or (event in TITLE_EVENTS and not has_title)
+        event == SETTINGS_EVENT
+        or event in TURN_EVENTS
+        or not event
+        or (event in TITLE_EVENTS and not has_title)
     )
 
 

@@ -5,10 +5,10 @@ import shlex
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, claude, grok, stores
+from . import __version__, claude, codex_import, grok, stores
 from .codex_state import selected_rollout
 from .compatibility import detect_version, parse_version, session_version_issue, version_issue
-from .discovery import load_session
+from .discovery import index_rollouts, load_session
 from .errors import BlockedError, IntegrityError, UnsupportedError, UsageError
 from .locking import processes_writing
 from .profiles import ENV, STORES, Profile
@@ -16,12 +16,20 @@ from .rollout import ARCHIVED_DIR, RolloutFile, compare_rollouts, measure_rollou
 from .security import check_path, require_uuid
 from .session import BLOCKED, UNSUPPORTED, SessionInfo
 from .storage import copy_private, staged_rollout
-from .sync import ALREADY_SYNCED, CONFLICT, DESTINATION_NEWER, FAST_FORWARD, READY
+from .sync import (
+    ALREADY_SYNCED,
+    CONFLICT,
+    DESTINATION_NEWER,
+    FAST_FORWARD,
+    READY,
+    dependent_sessions,
+)
 from .transcript import (
     Transcript,
     append_records,
     codex_records,
     independent_imports,
+    legacy_marker,
     milliseconds,
     read_codex,
 )
@@ -96,6 +104,8 @@ def _render(
     target: Path,
     directory: Path,
     native: bool,
+    settings: codex_import.Model | None,
+    marker: str | None,
 ) -> None:
     path = directory / target.name
     if native:
@@ -106,9 +116,10 @@ def _render(
                 staging.rename(path)
         if dest.tool == "grok":
             grok.write(source, current, path)
+        elif dest.tool == "claude":
+            append_records(path, claude.encode(source, current))
         else:
-            encode = claude.encode if dest.tool == "claude" else codex_records
-            append_records(path, encode(source, current))
+            append_records(path, codex_records(source, current, settings, marker))
     info = SessionInfo(source.info.uuid, dest.name, dest.tool, "SUPPORTED")
     if dest.tool == "codex":
         converted = read_codex(current.info if current else info, path)
@@ -171,6 +182,23 @@ def _versions(source: Profile, dest: Profile, transcript: Transcript) -> dict[st
     return versions
 
 
+def _codex_target(plan, home: Path, target: Path, current: Transcript | None):
+    uuid = plan["session_uuid"]
+    marker = None
+    if current and current.info.import_provider:
+        settings = codex_import.verify_import(home, current.info)
+    else:
+        settings = codex_import.destination_model(home)
+        if current:
+            marker = legacy_marker(current)
+            if dependent_sessions(index_rollouts(home), uuid, 0, {uuid}):
+                raise BlockedError("another session depends on the legacy import")
+            plan["warnings"].append("Repairing missing model metadata in a 0.6.0 import.")
+    plan["codex_index"] = codex_import.index_plan(home, uuid, target, settings)
+    plan["selected_rollout"] = None
+    return settings, marker
+
+
 def _prepare(plan: dict, source: Profile, dest: Profile, directory: Path | None) -> None:
     uuid = plan["session_uuid"]
     transcript = _read(source, uuid, directory is not None)
@@ -181,6 +209,8 @@ def _prepare(plan: dict, source: Profile, dest: Profile, directory: Path | None)
     if info.compatibility == BLOCKED:
         raise BlockedError("; ".join(info.reasons))
     versions = _versions(source, dest, transcript)
+    if dest.tool == "codex" and source.tool != "codex":
+        check_path(Path(dest.home), Path(dest.home) / "config.toml")
     try:
         current = _read(dest, uuid, directory is not None)
     except UsageError:
@@ -212,7 +242,21 @@ def _prepare(plan: dict, source: Profile, dest: Profile, directory: Path | None)
         native = False
     plan["comparison"] = "native_jsonl" if native else "visible_messages"
     status, common = _compare(transcript, current, native)
+    settings = marker = None
+    if (
+        dest.tool == "codex"
+        and source.tool != "codex"
+        and status in (READY, FAST_FORWARD, ALREADY_SYNCED)
+    ):
+        if not current or current.info.imported:
+            settings, marker = _codex_target(plan, Path(dest.home), target, current)
+            if marker:
+                status = FAST_FORWARD
+        elif not current.info.model_provider or not current.info.model:
+            raise UnsupportedError("existing Codex thread is missing provider or model")
     files = _files(dest, target, transcript, current, status)
+    if marker:
+        files[0]["common_bytes"] = 0
     if current and current.info.sha256 != files[0]["previous_sha256"]:
         raise IntegrityError("destination changed during conversion")
     watched = [Path(item["destination"]) for item in files] + [transcript.path]
@@ -258,7 +302,16 @@ def _prepare(plan: dict, source: Profile, dest: Profile, directory: Path | None)
                 "Grok import needs a user message at the start of the new history"
             )
     if directory:
-        _render(transcript, current, dest, target, directory, native)
+        _render(
+            transcript,
+            None if marker else current,
+            dest,
+            target,
+            directory,
+            native,
+            settings,
+            marker,
+        )
         for item in files:
             generated = directory / Path(item["destination"]).name
             item.update(sha256=rollout_sha256(generated), size=generated.stat().st_size)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 - 2026-12-21
+
+- Fix Codex resume after Grok and Claude imports. Validate destination model settings, write provider and turn context, and verify the thread index. Reapply to repair an untouched 0.6.0 import.
+
 ## 0.6.0 - 2026-12-20
 
 - Migrate sessions among Codex, Claude Code and Grok Build profiles with dry-run, fast-forward, conflict detection, verification and rollback.

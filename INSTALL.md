@@ -5,7 +5,7 @@ The CLI is installed at `/usr/local/bin/codex-migrate` and reads the source tree
 ## Requirements
 
 - Linux
-- Python 3.10 or newer, standard library only
+- Python 3.11 or newer includes TOML support. On Python 3.10 install `tomli` for Grok and Claude imports into Codex, for example with `apt install python3-tomli` on Debian or Ubuntu.
 - The CLI for each selected profile on `PATH` (see [tested versions](docs/COMPATIBILITY.md))
 - `zstd` on `PATH`, only for compressed sessions
 - `bwrap` on `PATH`, only for `tests/native/run.sh`

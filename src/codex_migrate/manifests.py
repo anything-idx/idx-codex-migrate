@@ -92,6 +92,29 @@ def _valid_rollout(item: dict) -> bool:
     )
 
 
+def _valid_index(manifest: dict) -> bool:
+    change = manifest.get("codex_index")
+    if change is None:
+        return True
+    if (
+        manifest["destination_tool"] != "codex"
+        or manifest["source_tool"] not in ("grok", "claude")
+        or manifest["selected_rollout"] is not None
+        or len(manifest["rollouts"]) != 1
+        or not isinstance(change["database"], str)
+    ):
+        return False
+    for row in (change["selected"], change["previous"]):
+        if row is not None and (
+            not isinstance(row, list)
+            or len(row) != 4
+            or not isinstance(row[0], str)
+            or any(field is not None and not isinstance(field, str) for field in row[1:])
+        ):
+            return False
+    return change["selected"][0] == manifest["rollouts"][0]["destination"]
+
+
 def _valid(manifest: dict, migration_id: str) -> bool:
     require_uuid(manifest["session_uuid"])
     pointer = manifest["selected_rollout"]
@@ -104,6 +127,7 @@ def _valid(manifest: dict, migration_id: str) -> bool:
         )
         and isinstance(manifest["destination_home"], str)
         and isinstance(manifest["status"], str)
+        and _valid_index(manifest)
         and all(_valid_rollout(item) for item in manifest["rollouts"])
         and all(isinstance(manifest[key], list) for key in ("created_files", "updated_files"))
         and all(

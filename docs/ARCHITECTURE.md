@@ -22,6 +22,7 @@ scripts/               install and uninstall
 | `sync.py` | Status, per-file actions, branch and fork handling |
 | `migration.py` | Dry-run plan and apply |
 | `rollback.py` | Undo of one migration |
+| `codex_import.py` | Destination model configuration, imported thread indexing, verification and rollback |
 | `codex_state.py` | Access to the Codex SQLite databases |
 | `locking.py` | Codex writer lock, migration lock, check for writing processes |
 | `storage.py` | Durable copy, staging, atomic publish |
@@ -76,10 +77,14 @@ Codex holds an exclusive `flock` on `thread-writer-locks/UUID.lock` while a sess
 
 | Database | Use |
 |---|---|
-| `state_5.sqlite` | Read the recorded rollout path. Update it only when another branch becomes the selected one |
+| `state_5.sqlite` | Select a native rollout or register the path and model settings of a mixed import |
 | `thread_history_1.sqlite` | Codex keeps the displayed turns here, with a byte offset into the rollout. Codex continues from that offset |
 
-A pure extension needs no change: Codex reads the new records on the next resume. When the replaced file differs before the offset, the tool deletes the rows of that rollout in one transaction and Codex rebuilds them. Codex does not rebuild rows of earlier branches of a reverted or forked session, so the tool copies those rows from the source profile.
+A new mixed import takes its provider and model from the destination. The writer emits a CLI session header and turn contexts with conservative read-only permissions. It leaves native settings snapshots to Codex. For a fresh home, the installed `codex app-server` creates an empty database in a temporary home with closed input and a minimal environment. Only the checkpointed state database is published. Rollback leaves that shared schema in place.
+
+The writer lease covers file publication and the transaction on the session's `threads` row. The manifest stores the previous and selected path, provider, model and effort. Rollback removes a newly inserted row or restores the previous values. A changed selection blocks rollback. File recovery uses the existing backup and hash checks.
+
+For the history projection a pure extension needs no change. Codex reads the new records on the next resume. When the replaced file differs before the offset, the tool deletes the rows of that rollout in one transaction and Codex rebuilds them. Codex does not rebuild rows of earlier branches of a reverted or forked session, so the tool copies those rows from the source profile.
 
 ## Runtime paths
 
