@@ -40,7 +40,11 @@ class MockModel:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                self._send("text/event-stream", model.answer(body.get("input") or []))
+                if "messages" in body:
+                    model.requests.append(body["messages"])
+                    self._send("text/event-stream", chat_answer("completions" in self.path))
+                else:
+                    self._send("text/event-stream", model.answer(body.get("input") or []))
 
             def _send(self, kind: str, payload: bytes) -> None:
                 try:
@@ -99,3 +103,45 @@ class MockModel:
         return "".join(
             f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
         ).encode()
+
+
+def chat_answer(grok: bool) -> bytes:
+    if grok:
+        chunks = [
+            dict(index=0, delta=dict(role="assistant", content="Grok reply"), finish_reason=None),
+            dict(index=0, delta={}, finish_reason="stop"),
+        ]
+        data = [
+            dict(id="chatcmpl-x", object="chat.completion.chunk", model="mock", choices=[c])
+            for c in chunks
+        ]
+        return ("".join(f"data: {json.dumps(c)}\n\n" for c in data) + "data: [DONE]\n\n").encode()
+    events = [
+        dict(
+            type="message_start",
+            message=dict(
+                id="msg_mock",
+                type="message",
+                role="assistant",
+                model="claude-sonnet-4-6",
+                content=[],
+                stop_reason=None,
+                stop_sequence=None,
+                usage=dict(input_tokens=5, output_tokens=1),
+            ),
+        ),
+        dict(type="content_block_start", index=0, content_block=dict(type="text", text="")),
+        dict(
+            type="content_block_delta", index=0, delta=dict(type="text_delta", text="Claude reply")
+        ),
+        dict(type="content_block_stop", index=0),
+        dict(
+            type="message_delta",
+            delta=dict(stop_reason="end_turn", stop_sequence=None),
+            usage=dict(output_tokens=2),
+        ),
+        dict(type="message_stop"),
+    ]
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()

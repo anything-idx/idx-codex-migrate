@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 - 2026-12-20
+
+- Migrate sessions among Codex, Claude Code and Grok Build profiles with dry-run, fast-forward, conflict detection, verification and rollback.
+- Discover numbered Claude and Grok homes alongside Codex. Existing Codex configuration and migration manifests remain compatible.
+- Preserve native Codex and Claude profile histories. Across formats, transfer visible user and assistant messages and keep tool state local.
+- Exercise all six directions with native CLI binaries and local mock endpoints. See [compatibility](docs/COMPATIBILITY.md) and [test results](docs/TEST-REPORT.md).
+
 ## 0.5.0 - 2026-12-20
 
 Upgrade notes:

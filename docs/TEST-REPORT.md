@@ -1,7 +1,7 @@
 # Test report
 
 Date: 2026-12-20
-Tool: codex-migrate 0.5.0
+Tool: codex-migrate 0.6.0
 
 ## Commands
 
@@ -10,14 +10,30 @@ python3 -m unittest discover -s tests -t .
 tests/native/run.sh
 ```
 
-The first command uses a fake `codex` and temporary homes. The second one runs the real `codex` binary in a `bwrap` sandbox: no network, read-only system, temporary profiles, and a local model server. It uses no account and no quota. Without the sandbox, the native tests are skipped.
+The first command runs synthetic tests with temporary homes and skips the native cases. The second runs real binaries with a local model server inside a network-isolated Bubblewrap sandbox. Mixed tests run when Claude and Grok are also installed. No login or paid model endpoint is used.
 
-## Result
+## Results
 
-| Suite | Tests | Result | Repeated runs |
-|---|---|---|---|
-| Unit and CLI | 127 | Passed | 20 of 20 passed, on four parallel workers |
-| Native, Codex CLI 0.179.0 | 16 | Passed | 20 of 20 passed, on four parallel workers |
+| Suite | Tests | Result |
+|---|---|---|
+| Unit and CLI | 145 | Passed |
+| Native Codex | 16 | Passed |
+| Native mixed profiles | 4 | Passed |
+
+## Mixed resume checks
+
+The harness inspects ordered message content in requests received by the mock model. It uses Codex 0.179.0, Claude Code 2.1.353 and Grok Build 2.0.25.
+
+| Route | Checked |
+|---|---|
+| Codex → Claude → Grok → Codex → Grok → Claude → Codex | New work after each hop, prior context delivered on return, immediate reverse plan already synced |
+| Claude A → Claude B → Claude A → Codex → Claude B | Native JSONL copy and fast-forward, cold Codex resume with both turns displayed, continued work in Claude |
+| Grok → Claude → Grok → Codex | Grok-generated store, native Markdown export, resumed Grok and cold Codex context |
+| Codex A → Claude A → Codex B → Codex A → Claude B → Claude A | Independently imported histories with one UUID, resumed original profiles receive the new conversation |
+
+Synthetic cases also cover six repeated mixed loops, branch selection, interrupted replies, two-file rollback after a forced kill, pending WALs, stale backups, changed sources, divergent native tool records and rejected paths.
+
+A separate synthetic stress run transferred 2,002 messages from Codex A through Claude and Grok to Codex B. It compared every role and text at each hop, including Unicode, repeated replies and embedded Markdown headings, then rolled back the last import and checked that no destination rollout remained.
 
 ## Native resume checks
 
@@ -52,11 +68,11 @@ Removing the index reset, the branch index copy, the branch selection, the write
 | Safety | Symlinks, permissions, path confinement, damaged backups and manifests, no overwrite, disk failure, locked database, no conversation text in state files |
 | Rollback | Manifests of 0.1.0 and 0.4.0 format, changed, moved, forked, and reverted sessions |
 
-## Mutation testing
+## Historical 0.5.0 mutation testing
 
 459 generated source mutations in 13 modules: 405 were detected. The other 54 were reviewed one by one. Most cannot be seen by a test: disk flushes, default values, polling details, and checks that repeat an earlier one. The rest concern display titles, handling of invalid list input, and boundary cases without effect on stored data.
 
-## Performance
+## Historical 0.5.0 performance
 
 Synthetic data, same machine, median of five runs each, alternating order. The profile holds 151 sessions with 283 MB. The migrated session has 156 MB.
 
@@ -78,4 +94,4 @@ Peak memory is 17 to 20 MB for 0.4.0 and 19 to 23 MB for 0.5.0. It does not grow
 - Native resume with a real account and the real model service
 - Other Codex CLI versions
 
-No production profile or session was used or modified.
+Production checks were limited to read-only inspection, discovery and dry-run. All transfer and rollback tests used temporary profiles.

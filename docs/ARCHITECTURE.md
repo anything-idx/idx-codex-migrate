@@ -6,7 +6,7 @@
 codex-migrate          launcher
 src/codex_migrate/     Python package
 config/                profile examples
-tests/                 synthetic tests, and tests/native for the real Codex binary
+tests/                 synthetic tests, and tests/native for real CLI binaries
 scripts/               install and uninstall
 ```
 
@@ -27,12 +27,27 @@ scripts/               install and uninstall
 | `storage.py` | Durable copy, staging, atomic publish |
 | `manifests.py` | Migration IDs, manifests, history, log |
 | `backups.py` | Backup report and pruning |
-| `compatibility.py` | Codex CLI version gate |
+| `compatibility.py` | Installed CLI versions and Codex release checks |
+| `stores.py` | Claude and Grok discovery, UUID lookup, file and journal checks |
+| `bridge.py` | Cross-tool and Claude/Grok profile planning, comparison and conversion |
+| `transcript.py` | Ordered role, text and timestamp records plus the Codex reader and encoder |
+| `claude.py` | Parent-linked project JSONL and active session checks |
+| `grok.py` | Host-native SQLite, content-addressed messages, turn records and metadata |
 | `security.py` | Symlink, traversal, permissions, UUID |
 | `workspace.py` | Read-only cwd and Git warnings |
 | `paths.py` | Runtime path resolution |
 
-## Data flow
+## Mixed transfers
+
+One local CLI coordinates adapters for each store. It uses the same migration lock, manifests, backups, publication and rollback as the native Codex route. No background service is required.
+
+1. Read the selected history. Codex follows ancestor offsets and prefers completed message events to avoid counting model input twice. Claude walks the latest parent chain, including earlier compacted history. Grok follows the session manifest to the root and its ordered turn references, verifying the referenced blobs.
+2. Compare the common prefix of ordered role and text pairs. This takes linear time and holds the visible text in memory. Timestamps and generated message IDs do not decide which side is newer. Claude copies with shared native history additionally require the entire earlier file as a byte prefix. A newly encoded Codex or Claude file carries a random `codex_migrate_import_id` on its first record. Native copies keep that marker. Different markers distinguish independent imports when the same UUID returns via a second profile of the original tool. Only single-rollout Codex conflicts qualify for this comparison.
+3. On apply, build a private copy of the destination and add only the missing suffix. A new Codex rollout includes both model inputs and visible events. Claude chains entries through `parentUuid`. Grok stores model messages and visible turns separately and updates the session root and local metadata.
+4. Read the staged result through the destination adapter and compare every visible message to the source. Check source and destination hashes, back up replacements, record each target before publishing, and verify the final hashes. A failed or interrupted Grok update can be undone using the same manifest even if only one file was published.
+5. A changed destination blocks rollback. Legacy manifests default to Codex. Each backup is checked against the corresponding destination path, including both Grok files sharing one session UUID.
+
+## Codex profile data flow
 
 1. Resolve profiles from config, then optional home discovery.
 2. Index rollout files in `sessions/` and `archived_sessions/`. Rollout JSONL is the source of truth.

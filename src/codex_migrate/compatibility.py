@@ -12,7 +12,7 @@ VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?")
 
 
 @dataclass(frozen=True)
-class CodexVersion:
+class CliVersion:
     raw: str
     version: str
 
@@ -20,14 +20,18 @@ class CodexVersion:
 def parse_version(text: str) -> str:
     match = VERSION_RE.search(text)
     if not match:
-        raise UnsupportedError(f"unable to parse Codex CLI version from: {text!r}")
+        raise UnsupportedError(f"unable to parse CLI version from: {text!r}")
     return match.group()
 
 
-def detect_codex_version() -> CodexVersion:
-    command = shutil.which("codex")
+def detect_codex_version() -> CliVersion:
+    return detect_version("codex")
+
+
+def detect_version(tool: str) -> CliVersion:
+    command = shutil.which(tool)
     if not command:
-        raise UnsupportedError("codex CLI was not found on PATH")
+        raise UnsupportedError(f"{tool} CLI was not found on PATH")
     try:
         completed = subprocess.run(
             [command, "--version"],
@@ -40,8 +44,8 @@ def detect_codex_version() -> CodexVersion:
         raise UnsupportedError(f"failed to run {command} --version") from exc
     raw = (completed.stdout or completed.stderr).strip()
     if completed.returncode != 0 or not raw:
-        raise UnsupportedError(f"codex --version failed: {raw or completed.returncode}")
-    return CodexVersion(raw=raw, version=parse_version(raw))
+        raise UnsupportedError(f"{tool} --version failed: {raw or completed.returncode}")
+    return CliVersion(raw=raw, version=parse_version(raw))
 
 
 def version_issue(version: str) -> str | None:

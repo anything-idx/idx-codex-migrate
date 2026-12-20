@@ -54,8 +54,11 @@ def _upgrade(manifest: dict) -> dict:
     replaced = manifest.get("mode") == "fast_forward"
     backups = manifest.get("backup_references") or []
     common = next(
-        (Path(item["backup"]).stat().st_size for item in backups
-         if item["source"] == destination and Path(item["backup"]).is_file()),
+        (
+            Path(item["backup"]).stat().st_size
+            for item in backups
+            if item["source"] == destination and Path(item["backup"]).is_file()
+        ),
         0,
     )
     item = {
@@ -94,6 +97,11 @@ def _valid(manifest: dict, migration_id: str) -> bool:
     pointer = manifest["selected_rollout"]
     return (
         manifest["migration_id"] == migration_id
+        and manifest.get("destination_tool", "codex") in ("codex", "grok", "claude")
+        and (
+            manifest.get("destination_tool", "codex") == "codex"
+            or (pointer is None and not manifest["pointer_changed"])
+        )
         and isinstance(manifest["destination_home"], str)
         and isinstance(manifest["status"], str)
         and all(_valid_rollout(item) for item in manifest["rollouts"])

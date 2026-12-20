@@ -137,7 +137,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, set[str]]:
     parser = argparse.ArgumentParser(
         prog="codex-migrate",
         usage="codex-migrate [--version] [--json] [COMMAND ...]",
-        description="Migrate a Codex session between local profiles without changing the source.",
+        description="Migrate a Codex, Claude Code or Grok session between local profiles without changing the source.",
         epilog=COMMANDS_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -202,7 +202,7 @@ def interactive() -> int:
     if not profiles:
         raise UsageError("no profiles found")
     for index, profile in enumerate(profiles, start=1):
-        print(f"{index}. {profile.name} ({profile.codex_home})")
+        print(f"{index}. {profile.name} ({profile.tool}, {profile.home})")
     source = _pick("Source profile number: ", profiles, "profile")
     dest = _pick("Destination profile number: ", profiles, "profile")
     sessions = list_sessions(get_profile(paths, source.name, home_root=_home_root()))

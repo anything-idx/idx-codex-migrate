@@ -50,3 +50,13 @@ def require_uuid(value: str) -> str:
     if not UUID_RE.fullmatch(value or ""):
         raise IntegrityError(f"invalid session UUID: {value}")
     return value.lower()
+
+
+def check_path(home: Path, path: Path) -> None:
+    assert_no_traversal(path, home)
+    relative = path.relative_to(home)
+    if any((home / part).is_symlink() for part in (relative, *relative.parents)):
+        raise BlockedError(f"session path crosses a symlink: {path}")
+    if path.exists():
+        assert_regular_file(path)
+        assert_safe_permissions(path)

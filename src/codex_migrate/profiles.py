@@ -9,21 +9,24 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import __version__
-from .compatibility import detect_codex_version
+from .compatibility import detect_version
 from .errors import BlockedError, MigrateError, UsageError
 from .paths import RuntimePaths
 
+ENV = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "grok": "GROK_HOME"}
+STORES = {"codex": "sessions", "claude": "projects", "grok": "agent-host/sessions"}
 ALIAS_RE = re.compile(
-    r"""^\s*alias\s+([A-Za-z0-9_]+)=['"]CODEX_HOME=([^'"]+)\s+codex""",
-    re.IGNORECASE,
+    r"""^\s*alias\s+([\w.-]+)=['"](?:env\s+)?(\w+)=([^'"\s]+)\s+(codex|claude|grok)\b"""
 )
-HOME_NAME_RE = re.compile(r"\.codex\d*")
+HOME_NAME_RE = re.compile(r"\.(codex|claude|grok)\d*")
+Location = tuple[str, Path]
 
 
 @dataclass
 class Profile:
     name: str
-    codex_home: str
+    tool: str
+    home: str
     exists: bool
     readable: bool
     symlink: bool
@@ -34,8 +37,12 @@ class Profile:
     sessions_dir: bool
     source: str
 
+    @property
+    def codex_home(self) -> str | None:
+        return self.home if self.tool == "codex" else None
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        return asdict(self) | {ENV[self.tool].lower(): self.home}
 
 
 def _load_config(path: Path) -> dict:
@@ -50,20 +57,29 @@ def _load_config(path: Path) -> dict:
     return data
 
 
-def _configured_homes(config: dict) -> dict[str, Path]:
+def _configured_homes(config: dict) -> dict[str, Location]:
     profiles = config.get("profiles", {})
     if not isinstance(profiles, dict):
         raise UsageError("profile config.profiles must be an object")
     homes = {}
     for name, spec in profiles.items():
-        home = spec.get("codex_home") if isinstance(spec, dict) else None
-        if not isinstance(home, str) or not home:
-            raise UsageError(f"profile {name} is missing codex_home")
-        homes[name] = Path(home).expanduser()
+        if not isinstance(spec, dict):
+            raise UsageError(f"invalid profile: {name}")
+        entries = [(tool, spec[key.lower()]) for tool, key in ENV.items() if key.lower() in spec]
+        if "home" in spec:
+            entries.append((spec.get("tool"), spec["home"]))
+        if len(entries) != 1:
+            raise UsageError(f"profile {name} needs exactly one home")
+        tool, home = entries[0]
+        if not isinstance(tool, str) or tool not in ENV or spec.get("tool", tool) != tool:
+            raise UsageError(f"invalid tool for profile {name}")
+        if not isinstance(home, str) or not home or "\x00" in home:
+            raise UsageError(f"invalid home for profile {name}")
+        homes[name] = tool, Path(home).expanduser().absolute()
     return homes
 
 
-def _read_aliases(alias_file: str | None) -> dict[str, str]:
+def _read_aliases(alias_file: str | None) -> dict[str, Location]:
     if not alias_file:
         return {}
     path = Path(alias_file).expanduser()
@@ -73,22 +89,29 @@ def _read_aliases(alias_file: str | None) -> dict[str, str]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}
-    return {match.group(1): match.group(2) for match in map(ALIAS_RE.match, lines) if match}
+    return {
+        match[1]: (match[4], Path(match[3]).expanduser().absolute())
+        for match in map(ALIAS_RE.match, lines)
+        if match and ENV[match[4]] == match[2]
+    }
 
 
-def _discover_homes(root: Path) -> dict[str, Path]:
+def _discover_homes(root: Path) -> dict[str, Location]:
     try:
         entries = list(root.iterdir())
     except OSError:
         return {}
     return {
-        entry.name[1:]: entry
+        entry.name[1:]: (match[1], entry.absolute())
         for entry in entries
-        if HOME_NAME_RE.fullmatch(entry.name) and entry.is_dir() and not entry.is_symlink()
+        if (match := HOME_NAME_RE.fullmatch(entry.name))
+        and entry.is_dir()
+        and not entry.is_symlink()
     }
 
 
-def _describe(name: str, home: Path, alias_home: str | None, source: str) -> Profile:
+def _describe(name: str, location: Location, alias: Location | None, source: str) -> Profile:
+    tool, home = location
     try:
         info = home.stat()
     except OSError:
@@ -96,15 +119,16 @@ def _describe(name: str, home: Path, alias_home: str | None, source: str) -> Pro
     readable = info is not None and os.access(home, os.R_OK | os.X_OK)
     return Profile(
         name=name,
-        codex_home=str(home),
+        tool=tool,
+        home=str(home),
         exists=info is not None,
         readable=readable,
         symlink=home.is_symlink(),
         owner=str(info.st_uid) if info else None,
         mode=oct(stat.S_IMODE(info.st_mode)) if info else None,
-        alias_home=alias_home,
-        alias_matches=(alias_home == str(home)) if alias_home else None,
-        sessions_dir=readable and (home / "sessions").is_dir(),
+        alias_home=str(alias[1]) if alias else None,
+        alias_matches=alias == location if alias else None,
+        sessions_dir=readable and (home / STORES[tool]).is_dir(),
         source=source,
     )
 
@@ -113,7 +137,7 @@ def list_profiles(paths: RuntimePaths, home_root: Path | None = None) -> list[Pr
     config = _load_config(paths.config_file)
     aliases = _read_aliases(config.get("alias_file"))
     configured = _configured_homes(config)
-    discovered = {name: Path(home).expanduser() for name, home in aliases.items()}
+    discovered = aliases.copy()
     if config.get("discover_homes", True):
         discovered |= _discover_homes(home_root or Path.home())
     return [
@@ -127,8 +151,8 @@ def get_profile(paths: RuntimePaths, name: str, home_root: Path | None = None) -
         if profile.name != name:
             continue
         if profile.symlink:
-            raise BlockedError(f"CODEX_HOME symlink rejected: {profile.codex_home}")
-        if not profile.exists:
+            raise BlockedError(f"profile home symlink rejected: {profile.home}")
+        if not profile.exists or not Path(profile.home).is_dir():
             raise UsageError(f"profile does not exist: {name}")
         if not profile.readable:
             raise BlockedError(f"profile is not readable: {name}")
@@ -137,16 +161,18 @@ def get_profile(paths: RuntimePaths, name: str, home_root: Path | None = None) -
 
 
 def doctor(paths: RuntimePaths, home_root: Path | None = None) -> dict:
-    version = version_error = None
-    try:
-        version = detect_codex_version().raw
-    except MigrateError as exc:
-        version_error = str(exc)
+    versions = {}
+    for tool in ENV:
+        try:
+            versions[f"{tool}_version"] = detect_version(tool).raw
+            versions[f"{tool}_version_error"] = None
+        except MigrateError as exc:
+            versions[f"{tool}_version"] = None
+            versions[f"{tool}_version_error"] = str(exc)
     return {
         "tool_version": __version__,
         "python": platform.python_version(),
-        "codex_version": version,
-        "codex_version_error": version_error,
+        **versions,
         "config_file": str(paths.config_file),
         "state_dir": str(paths.state_dir),
         "source_mode": paths.source_mode,

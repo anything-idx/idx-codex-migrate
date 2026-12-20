@@ -1,12 +1,45 @@
 # codex-migrate
 
-`codex-migrate` moves the work on one Codex session between local profiles on the same machine. It keeps the session UUID and the original rollout bytes, so every profile can continue with native `codex resume`.
+Version `0.6.0` transfers a local session between Codex, Claude Code and Grok Build profiles on one machine. The UUID stays the same. Resume in the destination, do more work, then migrate back or continue in another profile.
 
-Version: `0.5.0`.
+| Route | What travels |
+|---|---|
+| Codex ↔ Codex | Native rollout history including tool calls, compaction, forks and branches under the Codex rules below |
+| Claude Code ↔ Claude Code | The main project JSONL file, byte for byte, including tool events |
+| Any pair of different tools, in either direction | Ordered user and assistant text, workspace, UUID and message times where available |
+| Grok Build ↔ Grok Build | The same text transfer as a mixed route |
 
-A session can travel as often as needed: from A to B, back to A, on to C, and back to any earlier profile. Each step brings the full history, including tool calls and compaction.
+The native rows apply to copies with a shared file history. A session can also travel from Codex A through Claude to Codex B and back to Codex A. When the two profiles have independent import origins, the tool checks the visible conversation and preserves each profile's local records. The same rule applies to two Claude homes. See the [compatibility matrix](docs/COMPATIBILITY.md) for branch restrictions.
 
-This tool does not create a new session and paste the old prompt. It does not read `auth.json` and does not rewrite account metadata.
+A mixed transfer writes a native session at the destination. On return it adds only the new messages to that profile's existing session. Earlier native records stay in place. Tool calls and results, attachments, hidden reasoning, account details, system prompts, permissions, checkpoints and subagent files do not transfer between formats. Important results that appear only in tool output should be summarized in the conversation first. Text in messages may itself contain sensitive data.
+
+## Round trip
+
+Start with an existing session. Close it in both profiles before applying. Check `status` in each dry-run and use the printed `resume_command` after a successful transfer.
+
+```bash
+codex-migrate doctor
+codex-migrate list codex1
+codex-migrate codex1 claude SESSION_UUID --dry-run
+codex-migrate codex1 claude SESSION_UUID --apply
+codex-migrate verify claude SESSION_UUID
+```
+
+After adding work in Claude, close that session and transfer it to Grok.
+
+```bash
+codex-migrate claude grok SESSION_UUID --dry-run
+codex-migrate claude grok SESSION_UUID --apply
+```
+
+After continuing in Grok, close it and return to the original Codex profile.
+
+```bash
+codex-migrate grok codex1 SESSION_UUID --dry-run
+codex-migrate grok codex1 SESSION_UUID --apply
+```
+
+For a mixed route, `common_messages`, `source_only` and `destination_only` count visible messages. The comparison uses the exact role and text in order. Two histories with the same visible text are synced for this purpose, even if local tool state differs. Independent new messages on both sides cause a conflict. A matching UUID in a different workspace blocks conversion.
 
 ## Status
 
@@ -20,11 +53,15 @@ A dry-run compares the histories in both profiles. File size and modification ti
 | `DESTINATION_NEWER` | The destination continues the history of the source | Refuse, print the command for the other direction |
 | `CONFLICT` | Both sides added different conversation after they last matched | Refuse, print what each side added |
 | `UNSUPPORTED` | The session cannot be moved safely | Refuse, print the reason |
-| `BLOCKED` | The session is open in Codex, or a safety check failed | Refuse, print the reason |
+| `BLOCKED` | A session is open or a safety check failed | Refuse, print the reason |
 
-Codex writes a `thread_settings_applied` record when the model or permissions change. That record alone is not a conflict. When the other side has new conversation, its history wins, the plan prints a warning, and the backup keeps the replaced settings. Every other difference counts as conversation.
+For Codex ↔ Codex, Codex writes a `thread_settings_applied` record when the model or permissions change. That record alone is not a conflict. When the other side has new conversation, its history wins, the plan prints a warning, and the backup keeps the replaced settings. Every other difference counts as conversation.
 
-## What this version supports
+## Compatibility
+
+Migration checks the CLI versions for the selected tools. The tested releases are Codex `0.179.0`, Claude Code `2.1.353` and Grok Build `2.0.25` (unified). See [the storage formats and limits](docs/COMPATIBILITY.md).
+
+### Codex profile transfers
 
 - Codex CLI `0.179.0`
 - Any number of profiles
@@ -40,7 +77,7 @@ Codex writes a `thread_settings_applied` record when the model or permissions ch
 - Any other Codex CLI version, including pre-releases
 - Sessions created by a newer Codex version than the installed one
 - Forks and reverted sessions with a missing history segment
-- Two profiles that share one Codex database through `sqlite_home`
+- Two Codex profiles that share one database through `sqlite_home`
 
 A successful apply is `INTEGRITY_VERIFIED`. It means that the files are complete and identical. The tool does not run native resume itself.
 
@@ -88,14 +125,25 @@ When `/var/lib/codex-migrate` does not exist, source-tree runs read `config/prof
 {
   "profiles": {
     "codex1": {"codex_home": "/root/.codex1"},
-    "codex2": {"codex_home": "/root/.codex2"}
+    "codex2": {"codex_home": "/root/.codex2"},
+    "claude": {"claude_config_dir": "/root/.claude"},
+    "claude2": {"tool": "claude", "home": "/root/.claude2"},
+    "grok": {"grok_home": "/root/.grok"}
   },
   "discover_homes": true,
   "alias_file": "/root/.bash_aliases"
 }
 ```
 
-Aliases are parsed as text. They are not executed. Profile names are not limited to `codex1` through `codex4`.
+An entry can use `tool` and `home` or the corresponding environment variable name in lowercase. Use existing, distinct profile directories. With discovery enabled, `.codex`, `.claude`, `.grok` and their numbered siblings are detected. The installed configuration remains in `/etc/codex-migrate/profiles.json`. Explicit entries take priority. The alias reader parses simple environment assignments as text and never executes the alias.
+
+```bash
+alias claude2='CLAUDE_CONFIG_DIR=/root/.claude2 claude'
+alias codex2='CODEX_HOME=/root/.codex2 codex'
+alias grok2='GROK_HOME=/root/.grok2 grok'
+```
+
+Initialize and sign in to each profile separately. No login files are copied.
 
 Overrides used by tests and source runs:
 
@@ -109,7 +157,7 @@ Overrides used by tests and source runs:
 1. `doctor` and `profiles`
 2. `list` and `inspect`
 3. `--dry-run`
-4. If the plan says that the session is open, close that session in Codex. Other sessions and an idle app-server can stay open
+4. Close the selected session in both tools. An idle Codex app-server can stay open
 5. `--apply`
 6. `verify`
 7. Resume with the printed native command
@@ -127,7 +175,7 @@ To continue in an earlier profile, run the same commands with source and destina
 
 ## When both profiles have new work
 
-`CONFLICT` changes nothing. The plan shows the number of records and turns that each side added. Codex has no merge for two histories, and the tool does not invent one. Continue in the profile that holds the work you need. If both sides matter, ask Codex in one profile to summarize its branch and paste the summary into the other.
+`CONFLICT` changes nothing. Native Codex plans show added records and turns. Mixed plans show added messages. Codex has no merge for two histories, and the tool does not invent one. Continue in the profile that holds the work you need. If both sides matter, ask Codex in one profile to summarize its branch and paste the summary into the other.
 
 ## Backup and rollback
 
@@ -137,7 +185,7 @@ Rollback removes files that the migration created and restores files that it rep
 
 Automatic rollback stops when the destination changed after the migration: the session was resumed and grew, or was moved, archived, compressed, reverted, or forked.
 
-The manifest names each destination file before it is published. After an interrupted apply, run the same apply again, or find the migration ID with `history` and run `rollback`.
+The manifest names each destination file before it is published. After an interrupted apply, use `history` to find the migration ID. If the Grok database and metadata disagree, roll back that migration before retrying. Each file is published atomically. A pair of files can be interrupted between writes.
 
 Backups are never deleted automatically. `backups` shows their size. `prune` removes backups of finished migrations older than the given number of days. Those migrations can no longer be rolled back.
 
@@ -157,7 +205,7 @@ Backups are never deleted automatically. `backups` shows their size. `prune` rem
 
 ## Known limitations
 
-- The tool writes only to the rollout files of the session, its rows in the Codex history index, and the selected rollout path of an existing session row. Titles and times in the Codex session list are refreshed by Codex on the next resume.
+- For Codex destinations, the tool writes only to the rollout files of the session, its rows in the Codex history index, and the selected rollout path of an existing session row. Titles and times in the Codex session list are refreshed by Codex on the next resume.
 - `CODEX_SQLITE_HOME` in the environment of another Codex process cannot be detected. The tool reads `sqlite_home` from `config.toml`.
 - The destination filesystem must support hard links.
 - The session picker may hide a migrated session because of account or provider filters. Direct UUID resume is the intended continuation path.

@@ -6,7 +6,7 @@ The CLI is installed at `/usr/local/bin/codex-migrate` and reads the source tree
 
 - Linux
 - Python 3.10 or newer, standard library only
-- `codex` CLI on `PATH`
+- The CLI for each selected profile on `PATH` (see [tested versions](docs/COMPATIBILITY.md))
 - `zstd` on `PATH`, only for compressed sessions
 - `bwrap` on `PATH`, only for `tests/native/run.sh`
 - root, for the planned install paths
@@ -22,11 +22,11 @@ bash scripts/install.sh
 
 The script:
 
-- checks Python and `codex --version`
+- checks Python and the versions of available CLIs
 - creates `/etc/codex-migrate`, `/var/lib/codex-migrate`, `/var/log/codex-migrate`, and `/run/lock/codex-migrate`
 - writes `profiles.json` only when that file does not already exist
 - installs `/usr/local/bin/codex-migrate`
-- does not modify any `CODEX_HOME`
+- leaves profile directories unchanged
 - does not modify shell aliases
 
 The install is safe to re-run. Existing configuration is kept.

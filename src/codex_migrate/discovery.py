@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import stores
 from .codex_state import selected_rollout
 from .errors import MigrateError, UsageError
 from .locking import writer_lock_held
@@ -86,7 +87,7 @@ def _load(
     index: dict[str, RolloutFile],
     titles: dict[str, str],
 ) -> SessionInfo:
-    home = Path(profile.codex_home)
+    home = Path(profile.home)
     files = _select(home, uuid, rollouts)
     for rollout in files.rollouts:
         assert_no_traversal(rollout.path, home)
@@ -111,7 +112,7 @@ def _load_or_report(
     try:
         return _load(profile, uuid, rollouts, index, titles)
     except (MigrateError, OSError) as exc:
-        home = Path(profile.codex_home)
+        home = Path(profile.home)
         paths = [item.path for item in rollouts]
         locked = writer_lock_held(home, uuid)
         return SessionInfo(
@@ -130,25 +131,26 @@ def _load_or_report(
 def list_sessions(
     profile: Profile, *, cwd: str | None = None, include_archived: bool = False
 ) -> list[SessionInfo]:
-    home = Path(profile.codex_home)
-    titles = _index_titles(home)
-    index = index_rollouts(home)
-    active = home / ACTIVE_DIR
-    sessions = [
-        _load_or_report(profile, uuid, rollouts, index, titles)
-        for uuid, rollouts in session_rollouts(index).items()
-        if include_archived or any(item.path.is_relative_to(active) for item in rollouts)
-    ]
+    if profile.tool != "codex":
+        sessions = list(stores.sessions(profile, include_archived))
+    else:
+        home = Path(profile.home)
+        titles = _index_titles(home)
+        index = index_rollouts(home)
+        active = home / ACTIVE_DIR
+        sessions = [
+            _load_or_report(profile, uuid, rollouts, index, titles)
+            for uuid, rollouts in session_rollouts(index).items()
+            if include_archived or any(item.path.is_relative_to(active) for item in rollouts)
+        ]
     if cwd:
         target = os.path.realpath(cwd)
         sessions = [item for item in sessions if item.cwd and os.path.realpath(item.cwd) == target]
     return sorted(sessions, key=lambda item: (item.updated or "", item.uuid), reverse=True)
 
 
-def find_session(
-    profile: Profile, uuid: str
-) -> tuple[list[RolloutFile], dict[str, RolloutFile]]:
-    index = index_rollouts(Path(profile.codex_home))
+def find_session(profile: Profile, uuid: str) -> tuple[list[RolloutFile], dict[str, RolloutFile]]:
+    index = index_rollouts(Path(profile.home))
     rollouts = session_rollouts(index).get(uuid)
     if not rollouts:
         raise UsageError(f"session {uuid} not found in profile {profile.name}")
@@ -157,5 +159,7 @@ def find_session(
 
 def load_session(profile: Profile, uuid: str) -> SessionInfo:
     uuid = require_uuid(uuid)
+    if profile.tool != "codex":
+        return stores.load(profile, uuid).info
     rollouts, index = find_session(profile, uuid)
-    return _load(profile, uuid, rollouts, index, _index_titles(Path(profile.codex_home)))
+    return _load(profile, uuid, rollouts, index, _index_titles(Path(profile.home)))

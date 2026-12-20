@@ -2,7 +2,29 @@
 
 Checked on 2026-12-20 against the installed CLI and official sources.
 
-## Installed CLI
+## Profile and storage matrix
+
+| Tool | Version | Profile root | Session data |
+|---|---|---|---|
+| Codex | 0.179.0 | `CODEX_HOME` | Active or archived JSONL rollouts with optional Zstandard compression |
+| Claude Code | 2.1.353 | `CLAUDE_CONFIG_DIR` | `projects/<encoded-cwd>/<uuid>.jsonl` |
+| Grok Build | 2.0.25 unified | `GROK_HOME` | `agent-host/sessions/<uuid>/session.sqlite` and `meta.json`, host-native manifest v1 |
+
+The selected CLI versions must match the matrix. A third tool can be absent. Profile roots must already exist. The native offline suite exercised all six directed tool pairs, return transfers with new messages, independently imported copies and two Claude homes. Temporary homes contained synthetic data.
+
+### Conversion boundaries
+
+- Claude transfers between homes copy the main JSONL. Subagent files, snapshots, paste cache and application state stay in the original profile. Conversion follows the latest parent chain, excludes sidechains, summary records and tool blocks, and rejects missing parents or ambiguous UUIDs. New Claude destinations currently require a project directory name of at most 200 characters.
+- Grok transfers use the standalone local Build store. Cloud sessions, the separate daemon store, legacy renderer stores, encrypted blobs and legacy ACP update logs are outside this matrix. The adapter verifies content addresses and reconstructs the ordered prompt and reply text. A nonempty SQLite journal or WAL blocks conversion. New conversations must begin with a user message.
+- Mixed transfers preserve the selected conversation. A Codex fork or revert uses the available ancestor segments up to the recorded byte offsets. Other native branches stay in Codex. Incomplete JSONL or an unsupported inline rollback can prevent conversion even when native Codex can resume the rollout.
+- An import into an empty Codex or Claude profile gets a new local import marker and retains the original session UUID. Single-rollout Codex conflicts and Claude histories with different import origins use the text comparison. Matching native origins keep their stricter native history checks.
+- The destination may compact long histories when resumed. The conversion step makes no model requests and cannot guarantee how much a provider retains in a context window.
+
+### Evidence
+
+The [Codex CLI documentation](https://developers.openai.com/codex/cli/features/) covers session continuation. Anthropic documents [Claude Code session persistence](https://code.claude.com/docs/en/how-claude-code-works) and [profile environment variables](https://code.claude.com/docs/en/env-vars). The [Grok Build guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/01-getting-started.md) describes UUID resume. The bundled Grok guide also describes a legacy `sessions/<encoded-cwd>` store. Storage decisions here follow the files the installed binaries produced and the history they actually submitted to a local mock model. These private formats can change between releases.
+
+## Codex release
 
 `codex-cli 0.179.0`
 

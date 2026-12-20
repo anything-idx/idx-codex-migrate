@@ -17,7 +17,6 @@ need() {
 }
 
 need "$PYTHON"
-need codex
 
 "$PYTHON" - <<'PY'
 import sys
@@ -26,7 +25,17 @@ if sys.version_info < (3, 10):
 print("python", sys.version.split()[0])
 PY
 
-codex --version
+found=0
+for tool in codex claude grok; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    "$tool" --version
+    found=1
+  fi
+done
+if (( ! found )); then
+  echo "install Codex, Claude Code or Grok Build first" >&2
+  exit 1
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "install.sh must run as root" >&2
@@ -55,4 +64,4 @@ EOF
 chmod 0755 "$PREFIX_BIN/codex-migrate"
 
 echo "installed $PREFIX_BIN/codex-migrate"
-echo "CODEX_HOME directories and shell aliases were not modified"
+echo "profile directories and shell aliases were not modified"
