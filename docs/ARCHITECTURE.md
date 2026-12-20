@@ -25,7 +25,7 @@ scripts/               install and uninstall
 | `security.py` | Symlink, traversal, permissions, UUID |
 | `locking.py` | `flock` migration lock and `/proc` scan |
 | `backup.py` | Manifest and backup writes |
-| `rollback.py` | Delete only unchanged files created by one migration |
+| `rollback.py` | Delete an unchanged copied file, or restore a fast-forward backup |
 | `workspace.py` | Read-only cwd and Git warnings |
 | `paths.py` | Runtime path resolution |
 
@@ -35,10 +35,11 @@ scripts/               install and uninstall
 2. Find sessions by scanning `sessions/` and, when asked, `archived_sessions/`.
 3. Treat rollout JSONL as the source of truth. `session_index.jsonl` supplies titles only. SQLite is opened read-only and is not required for existence.
 4. Classify the session. A completed single rollout is `READY` when it has no inherited history and, if compacted, the newest compaction is replayable.
-5. Dry-run prints the plan and writes nothing.
-6. Apply hashes the source, copies to a staging directory on the destination filesystem, rechecks the source hash and writer lock, then creates the destination file exclusively.
-7. Verify hashes and JSONL structure. This is not a resume test.
-8. Rollback removes the created file only if its hash is unchanged.
+5. If the destination already has the UUID, compare rollout bytes and classify `ALREADY_SYNCED`, `FAST_FORWARD`, `DESTINATION_NEWER`, or `CONFLICT`.
+6. Dry-run prints the plan and writes nothing.
+7. Apply rechecks hashes, prefix relation, writer locks, and processes, then either creates the destination file exclusively or atomically replaces an older prefix after backup.
+8. Verify hashes and JSONL structure. This is not a resume test.
+9. Rollback removes an unchanged copied file, or restores the destination backup after a fast-forward.
 
 ## Runtime paths
 

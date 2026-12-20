@@ -17,7 +17,8 @@ Sharing a workspace does not imply permission to share session data across user 
 - Symlinks are rejected for rollout files and profile homes.
 - Paths must stay inside the profile home.
 - World-writable rollout files are rejected.
-- Destination files are created with `O_EXCL` and are never overwritten.
+- A new destination file is created with `O_EXCL`.
+- Fast-forward may replace an existing destination rollout only when that file is a byte prefix of the source, after a backup, and only if the destination hash is unchanged at commit.
 - Sensitive runtime directories are `0700`. Sensitive files are `0600`.
 
 ## Logging

@@ -14,7 +14,7 @@ from .dependency import build_graph
 from .compatibility import detect_codex_version, require_supported
 from .discovery import find_rollouts, load_session, writer_lock_present
 from .errors import BlockedError, IntegrityError, UnsupportedError
-from .integrity import assert_same_hash, sha256_file, validate_jsonl
+from .integrity import assert_same_hash, rollout_relation, sha256_file, validate_jsonl
 from .locking import MigrationLock, assert_destination_idle
 from .paths import RuntimePaths, ensure_runtime_dirs
 from .profiles import Profile, get_profile
@@ -71,6 +71,22 @@ def list_history(paths: RuntimePaths) -> list[dict]:
 def _relative_under_home(path: Path, home: Path) -> Path:
     resolved = assert_no_traversal(path, home)
     return Path(os.path.relpath(resolved, home.resolve()))
+
+
+APPLY_STATUSES = {"READY", "FAST_FORWARD"}
+
+
+def _atomic_replace(staging: Path, destination: Path) -> None:
+    os.chmod(staging, 0o600)
+    with staging.open("rb") as handle:
+        os.fsync(handle.fileno())
+    os.replace(staging, destination)
+    directory = os.open(destination.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    os.chmod(destination, 0o600)
 
 
 def _exclusive_copy(source: Path, destination: Path) -> None:
@@ -131,12 +147,53 @@ def plan_migration(
         if not COMPACTED_NATIVE_RESUME_VERIFIED:
             status = "UNSUPPORTED"
             reasons.append("compacted migration awaits native resume verification")
-    if dest_rollouts:
+    sync = {
+        "relation": "missing",
+        "destination_path": None,
+        "destination_sha256": None,
+        "destination_size": None,
+    }
+    if len(dest_rollouts) > 1:
+        if status not in {"BLOCKED", "UNSUPPORTED"}:
+            status = "UNSUPPORTED"
+        reasons.append("destination has multiple rollout files")
+        sync["relation"] = "unsupported"
+    elif len(dest_rollouts) == 1 and len(session.rollout_paths) == 1:
+        dest_path = dest_rollouts[0]
+        assert_regular_file(dest_path)
+        assert_not_credential(dest_path)
+        assert_no_traversal(dest_path, dest_home)
+        assert_safe_permissions(dest_path)
+        validate_jsonl(dest_path)
+        relation = rollout_relation(Path(session.rollout_paths[0]), dest_path)
+        sync = {
+            "relation": relation,
+            "destination_path": str(dest_path),
+            "destination_sha256": sha256_file(dest_path),
+            "destination_size": dest_path.stat().st_size,
+        }
+        if status == "READY":
+            if relation == "equal":
+                status = "ALREADY_SYNCED"
+                reasons.append("destination already matches source")
+            elif relation == "fast_forward":
+                status = "FAST_FORWARD"
+                reasons.append("destination rollout is an older prefix of source")
+            elif relation == "destination_newer":
+                status = "DESTINATION_NEWER"
+                reasons.append("destination rollout is newer than source")
+            else:
+                status = "CONFLICT"
+                reasons.append("source and destination rollouts diverged")
+    elif dest_rollouts:
         status = "BLOCKED"
         reasons.append("destination already has this session UUID")
     if writer_lock_present(source_home, session_uuid):
         status = "BLOCKED"
         reasons.append("source writer lock is present")
+    if dest_rollouts and writer_lock_present(dest_home, session_uuid):
+        status = "BLOCKED"
+        reasons.append("destination writer lock is present")
     if check_processes:
         from .locking import destination_conflict_reasons, source_conflict_reasons
 
@@ -164,11 +221,14 @@ def plan_migration(
         assert_no_traversal(path, source_home)
         assert_safe_permissions(path)
         rel = _relative_under_home(path, source_home)
+        destination = dest_home / rel
+        if sync.get("destination_path"):
+            destination = Path(sync["destination_path"])
         files.append(
             {
                 "relative": str(rel),
                 "source": str(path),
-                "destination": str(dest_home / rel),
+                "destination": str(destination),
                 "sha256": sha256_file(path),
                 "size": path.stat().st_size,
             }
@@ -194,6 +254,7 @@ def plan_migration(
         "session": session.to_dict(),
         "workspace": workspace,
         "files": files,
+        "sync": sync,
         "dependency_graph": graph,
         "resume_command": resume,
         "account_note": (
@@ -225,10 +286,11 @@ def apply_migration(
     require_supported(plan["codex_version"], allow_apply=True)
     if plan["status"] == "UNSUPPORTED":
         raise UnsupportedError("; ".join(plan["reasons"]) or "session unsupported")
-    if plan["status"] != "READY":
+    if plan["status"] not in APPLY_STATUSES:
         raise BlockedError("; ".join(plan["reasons"]) or "migration blocked")
     if len(plan["files"]) != 1:
-        raise UnsupportedError("MVP apply supports only a single rollout file")
+        raise UnsupportedError("apply supports only a single rollout file")
+    fast_forward = plan["status"] == "FAST_FORWARD"
 
     migration_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     ensure_runtime_dirs(paths)
@@ -245,7 +307,10 @@ def apply_migration(
         "timestamp": _now(),
         "rollouts": plan["files"],
         "dependencies": plan.get("dependency_graph", {}).get("edges", []),
+        "mode": "fast_forward" if fast_forward else "copy",
         "created_files": [],
+        "updated_files": [],
+        "previous_destination_sha256": (plan.get("sync") or {}).get("destination_sha256"),
         "backup_references": [],
         "status": "STARTED",
         "verification_status": "NOT_RUN",
@@ -262,7 +327,20 @@ def apply_migration(
         dest_file = Path(plan["files"][0]["destination"])
         expected = plan["files"][0]["sha256"]
         assert_same_hash(source_file, expected)
-        if dest_file.exists() or dest_file.is_symlink():
+        previous_hash = manifest["previous_destination_sha256"]
+        if fast_forward:
+            if not dest_file.exists() or dest_file.is_symlink():
+                raise BlockedError("destination rollout disappeared before fast-forward")
+            assert_same_hash(dest_file, previous_hash)
+            if rollout_relation(source_file, dest_file) != "fast_forward":
+                raise BlockedError("destination is no longer an older prefix of source")
+            manifest["backup_references"] = backup_existing(
+                paths, migration_id, [dest_file, source_file]
+            )
+            if not manifest["backup_references"] or manifest["backup_references"][0]["sha256"] != previous_hash:
+                raise IntegrityError("destination backup hash mismatch")
+            write_json_atomic(manifest_path(paths, migration_id), manifest)
+        elif dest_file.exists() or dest_file.is_symlink():
             raise BlockedError("destination file already exists")
 
         staging_dir = Path(plan["destination_home"]) / ".codex-migrate-staging" / migration_id
@@ -271,6 +349,7 @@ def apply_migration(
         staging_file = staging_dir / source_file.name
         manifest["status"] = "COPYING"
         write_json_atomic(manifest_path(paths, migration_id), manifest)
+        replaced = False
         try:
             if fault == "source_changed":
                 # Test hook: simulate a race by refusing a mismatched rehash.
@@ -285,15 +364,27 @@ def apply_migration(
             assert_same_hash(source_file, expected)
             if writer_lock_present(Path(plan["source_home"]), plan["session_uuid"]):
                 raise BlockedError("source writer lock appeared before commit")
+            if writer_lock_present(Path(plan["destination_home"]), plan["session_uuid"]):
+                raise BlockedError("destination writer lock appeared before commit")
             if check_processes:
-                from .locking import source_conflict_reasons
+                from .locking import destination_conflict_reasons, source_conflict_reasons
 
                 late = source_conflict_reasons(plan["source_home"], [str(source_file)])
+                late.extend(destination_conflict_reasons(plan["destination_home"]))
                 if late:
                     raise BlockedError("; ".join(late))
-            if dest_file.exists():
-                raise BlockedError("destination conflict appeared before commit")
-            _exclusive_copy(staging_file, dest_file)
+            if fast_forward:
+                if fault == "dest_changed":
+                    raise IntegrityError("destination changed during migration")
+                assert_same_hash(dest_file, previous_hash)
+                if rollout_relation(source_file, dest_file) != "fast_forward":
+                    raise BlockedError("destination diverged before commit")
+                _atomic_replace(staging_file, dest_file)
+                replaced = True
+            else:
+                if dest_file.exists():
+                    raise BlockedError("destination conflict appeared before commit")
+                _exclusive_copy(staging_file, dest_file)
             assert_same_hash(dest_file, expected)
             assert_same_hash(source_file, expected)
         except Exception as exc:
@@ -301,8 +392,11 @@ def apply_migration(
             manifest["error"] = type(exc).__name__
             write_json_atomic(manifest_path(paths, migration_id), manifest)
             if dest_file.exists() and sha256_file(dest_file) == expected:
-                # Leave the file; rollback can remove an unchanged copy.
-                manifest["created_files"] = [str(dest_file)]
+                # Leave the file; rollback can undo an unchanged result.
+                if fast_forward and replaced:
+                    manifest["updated_files"] = [str(dest_file)]
+                elif not fast_forward:
+                    manifest["created_files"] = [str(dest_file)]
                 write_json_atomic(manifest_path(paths, migration_id), manifest)
             _log(paths, f"migration {migration_id} failed {type(exc).__name__}")
             raise
@@ -315,13 +409,22 @@ def apply_migration(
                 except OSError:
                     pass
 
-        manifest["created_files"] = [str(dest_file)]
-        manifest["backup_references"] = backup_existing(paths, migration_id, [dest_file])
+        if fast_forward:
+            manifest["updated_files"] = [str(dest_file)]
+        else:
+            manifest["created_files"] = [str(dest_file)]
+            manifest["backup_references"] = backup_existing(paths, migration_id, [dest_file])
         manifest["status"] = "FILES_COPIED"
         write_json_atomic(manifest_path(paths, migration_id), manifest)
         _log(paths, f"migration {migration_id} files copied")
 
-    verified = verify_destination(paths, dest_name, plan["session_uuid"], home_root=home_root)
+    verified = verify_destination(
+        paths,
+        dest_name,
+        plan["session_uuid"],
+        home_root=home_root,
+        expected_sha256=plan["files"][0]["sha256"],
+    )
     manifest["verification_status"] = verified["status"]
     if verified["status"] == "INTEGRITY_VERIFIED":
         manifest["status"] = "INTEGRITY_VERIFIED"

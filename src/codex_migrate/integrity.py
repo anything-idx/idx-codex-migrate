@@ -86,3 +86,33 @@ def assert_same_hash(path: Path, expected: str) -> str:
     if actual != expected:
         raise IntegrityError(f"SHA256 mismatch for {path.name}")
     return actual
+
+
+def _is_byte_prefix(prefix: Path, full: Path) -> bool:
+    prefix_size = prefix.stat().st_size
+    if full.stat().st_size < prefix_size:
+        return False
+    remaining = prefix_size
+    with prefix.open("rb") as left, full.open("rb") as right:
+        while remaining:
+            chunk = left.read(min(1024 * 1024, remaining))
+            other = right.read(len(chunk))
+            if chunk != other:
+                return False
+            remaining -= len(chunk)
+    return True
+
+
+def rollout_relation(source: Path, dest: Path) -> str:
+    """Compare two rollout files without returning conversation content."""
+    assert_regular_file(source)
+    assert_regular_file(dest)
+    source_size = source.stat().st_size
+    dest_size = dest.stat().st_size
+    if source_size == dest_size and sha256_file(source) == sha256_file(dest):
+        return "equal"
+    if dest_size < source_size and _is_byte_prefix(dest, source):
+        return "fast_forward"
+    if source_size < dest_size and _is_byte_prefix(source, dest):
+        return "destination_newer"
+    return "conflict"

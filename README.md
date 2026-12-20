@@ -2,7 +2,7 @@
 
 `codex-migrate` copies one Codex session from one local profile to another on the same machine. It keeps the session UUID and the original rollout bytes so the destination profile can continue with native `codex resume`.
 
-Version: `0.2.0`.
+Version: `0.3.0`.
 
 This tool does not create a new session and paste the old prompt. It does not read `auth.json`, rewrite account metadata, or edit SQLite.
 
@@ -13,9 +13,9 @@ Supported for `--apply`:
 - One completed rollout file
 - No `history_base`
 - No fork parent
-- No active writer lock
-- Destination does not already contain the UUID
+- No active writer lock on source or destination
 - Codex CLI `0.179.0`
+- Profiles `codex`, `codex1`, `codex2`, `codex3`, and `codex4`
 - A compacted rollout only when the newest compaction has `replacement_history` and `window_number`, and paginated history or `resume_metadata`
 
 Marked `UNSUPPORTED` and refused:
@@ -27,6 +27,18 @@ Marked `UNSUPPORTED` and refused:
 - Missing or circular dependencies
 
 An idle app-server daemon does not block a copy. An interactive Codex process, an active writer lock, or a process writing the rollout does block it.
+
+When the destination already has the same UUID, dry-run compares rollout bytes:
+
+| Status | Meaning | `--apply` |
+|---|---|---|
+| `READY` | Destination does not have the UUID | Copy a new file |
+| `FAST_FORWARD` | Destination is an older byte prefix of the source | Back up, then replace the destination rollout |
+| `ALREADY_SYNCED` | Both rollouts are identical | Refuse, nothing to write |
+| `DESTINATION_NEWER` | Source is an older byte prefix of the destination | Refuse overwrite |
+| `CONFLICT` | Neither rollout is a prefix of the other | Refuse, no merge |
+
+`--apply` runs only for `READY` and `FAST_FORWARD`. Immediately before writing, the tool rechecks source and destination hashes, the prefix relation, writer locks, and process state.
 
 A successful file copy is `FILES_COPIED` / `INTEGRITY_VERIFIED`. That is not proof that native resume restored the full context.
 
@@ -96,7 +108,9 @@ The tool does not resume the session, does not add `--yolo`, and does not replay
 
 ## Backup and rollback
 
-Each apply writes a manifest under the runtime migration directory and a copy of files created by that migration. Rollback deletes only those files, and only when their SHA256 still matches the migrated bytes.
+Each apply writes a manifest under the runtime migration directory. A new copy is backed up after creation. A fast-forward backs up the previous destination rollout and the source rollout before replacement.
+
+Copy rollback deletes only files created by that migration, and only when their SHA256 still matches the migrated bytes. Fast-forward rollback restores the previous destination bytes from backup, and only when the destination still matches the synced hash.
 
 If the destination session was resumed and the rollout changed, automatic rollback stops.
 
@@ -109,7 +123,11 @@ Rollback does not edit SQLite or `session_index.jsonl`. If Codex already rebuilt
 | `BLOCKED` and writer lock | A Codex process may still be writing the source session |
 | `BLOCKED` and destination process | Exit the destination TUI yourself; the tool will not kill processes or restart daemons |
 | `UNSUPPORTED` | Session is a non-replayable compaction, forked, multi-rollout, or has `history_base` |
-| UUID conflict | Destination already has that session |
+| `ALREADY_SYNCED` | Source and destination rollouts are identical |
+| `FAST_FORWARD` | Destination is older and is a byte prefix of the source |
+| `DESTINATION_NEWER` | Destination has history the source does not; overwrite is refused |
+| `CONFLICT` | The two rollouts diverged; the tool will not merge them |
+| UUID conflict | Destination already has that session and the bytes cannot be fast-forwarded |
 | Codex version error | MVP apply allows only `0.179.0` |
 | Resume rejected for account | Stop. Do not rewrite creator IDs or copy credentials |
 

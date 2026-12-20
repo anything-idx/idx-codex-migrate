@@ -1,5 +1,6 @@
 {
   "profiles": {
+    "codex": {"codex_home": "/root/.codex"},
     "codex1": {"codex_home": "/root/.codex1"},
     "codex2": {"codex_home": "/root/.codex2"},
     "codex3": {"codex_home": "/root/.codex3"},

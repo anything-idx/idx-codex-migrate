@@ -123,6 +123,21 @@ class CliIntegration(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_default_profile_name_does_not_block_itself(self) -> None:
+        fake_home = self.root / "operator-home"
+        dest = fake_home / ".codex"
+        (dest / "sessions").mkdir(parents=True)
+        config = write_profiles(self.root, {"codex1": self.home1, "codex": dest})
+        env = self.env.copy()
+        env["CODEX_MIGRATE_CONFIG"] = str(config)
+        env["HOME"] = str(fake_home)
+        env.pop("CODEX_HOME", None)
+        env.pop("CODEX_MIGRATE_SKIP_PROCESS_CHECK", None)
+        dry = self.run_cli(["codex1", "codex", SESSION_A, "--dry-run", "--json"], env=env)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        payload = json.loads(dry.stdout)
+        self.assertEqual(payload["status"], "READY", payload.get("reasons"))
+
     def test_default_home_process_is_detected(self) -> None:
         sys.path.insert(0, str(ROOT / "src"))
         from codex_migrate.locking import codex_processes_for_home

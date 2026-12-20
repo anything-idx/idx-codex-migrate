@@ -19,8 +19,12 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 
 | Class | Discovery | Apply |
 |---|---|---|
-| Completed single rollout, no `history_base` | Yes | Yes, byte copy |
-| Compacted single rollout with replayable newest compaction | Yes | Yes, byte copy |
+| Completed single rollout, no `history_base` | Yes | Yes, byte copy or fast-forward |
+| Compacted single rollout with replayable newest compaction | Yes | Yes, byte copy or fast-forward |
+| Same UUID, identical destination bytes | Yes | `ALREADY_SYNCED` |
+| Same UUID, destination is an older prefix | Yes | `FAST_FORWARD` |
+| Same UUID, destination is newer | Yes | `DESTINATION_NEWER` |
+| Same UUID, histories diverged | Yes | `CONFLICT` |
 | Compacted rollout whose newest compaction is not replayable | Yes | `UNSUPPORTED` |
 | Multiple rollouts | Yes | `UNSUPPORTED` |
 | Forked | Yes | `UNSUPPORTED` |
@@ -41,7 +45,7 @@ Replayable means the newest compacted record has `replacement_history` and `wind
 ## Verified locally
 
 - CLI reports `0.179.0`.
-- Synthetic tests cover the matrix above.
+- Synthetic tests cover the matrix above, including fast-forward, already-synced, newer-destination, and conflict cases.
 - An authorized production copy of one compacted paginated session kept the source bytes unchanged and resumed on the destination profile with read-only sandbox. The destination continued from the prior context. Session content is not stored in this repository.
 - Idle managed app-server daemons did not hold the tested session writer lock.
 

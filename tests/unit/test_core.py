@@ -26,7 +26,7 @@ from codex_migrate.dependency import build_graph  # noqa: E402
 from codex_migrate.discovery import list_sessions, load_session  # noqa: E402
 from codex_migrate.errors import BlockedError, IntegrityError, UnsupportedError  # noqa: E402
 from codex_migrate.integrity import sha256_file, validate_jsonl  # noqa: E402
-from codex_migrate.locking import MigrationLock  # noqa: E402
+from codex_migrate.locking import MigrationLock, _looks_like_codex, classify_process  # noqa: E402
 from codex_migrate.migration import apply_migration, plan_migration, verify_destination  # noqa: E402
 from codex_migrate.paths import runtime_paths  # noqa: E402
 from codex_migrate.profiles import get_profile  # noqa: E402
@@ -68,6 +68,18 @@ class Lab(unittest.TestCase):
 
 
 class TestBasics(Lab):
+    def test_migrate_process_is_not_codex(self) -> None:
+        cmdline = (
+            "/usr/bin/python3 /opt/codex-migrate/codex-migrate "
+            "codex1 codex 11111111-1111-4111-8111-111111111111 --dry-run --json"
+        )
+        self.assertFalse(_looks_like_codex(cmdline, "python3"))
+        self.assertFalse(_looks_like_codex("/usr/local/bin/codex-migrate codex1 codex UUID", "codex-migrate"))
+        self.assertTrue(_looks_like_codex("/root/.codex/packages/standalone/bin/codex resume UUID", "codex"))
+        self.assertTrue(_looks_like_codex("codex --version", "codex"))
+        self.assertEqual(classify_process("codex --version"), "probe")
+        self.assertEqual(classify_process("codex resume UUID"), "tui")
+
     def test_version_and_uuid(self) -> None:
         self.assertEqual(parse_version("codex-cli 0.179.0"), "0.179.0")
         self.assertTrue(is_supported("0.179.0"))
@@ -119,7 +131,7 @@ class TestMigration(Lab):
         plan = plan_migration(
             self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
         )
-        self.assertEqual(plan["status"], "BLOCKED")
+        self.assertEqual(plan["status"], "CONFLICT")
         with self.assertRaises(BlockedError):
             apply_migration(
                 self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
@@ -346,7 +358,7 @@ class TestMigration(Lab):
         with redirect_stdout(buf):
             code = main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("0.2.0", buf.getvalue())
+        self.assertIn("0.3.0", buf.getvalue())
 
     def test_uncommitted_workspace_warning(self) -> None:
         subprocess_mod = __import__("subprocess")
@@ -362,6 +374,87 @@ class TestMigration(Lab):
         )
         self.assertTrue(plan["workspace"]["dirty"])
         self.assertTrue(any("uncommitted" in item for item in plan["workspace"]["warnings"]))
+
+    def _append_record(self, path: Path, marker: str) -> None:
+        record = {
+            "timestamp": "2026-12-20T00:05:00.000Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "marker": marker},
+        }
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def test_fast_forward_sync_states_and_rollback(self) -> None:
+        source = self.add_single(compacted=True)
+        dest = self.home2 / source.relative_to(self.home1)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(source.read_bytes())
+        os.chmod(dest, 0o600)
+
+        equal = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(equal["status"], "ALREADY_SYNCED")
+        with self.assertRaises(BlockedError):
+            apply_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+
+        older = dest.read_bytes()
+        self._append_record(source, "source-only")
+        forward = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(forward["status"], "FAST_FORWARD")
+        self.assertEqual(forward["sync"]["relation"], "fast_forward")
+        newer = plan_migration(
+            self.paths, "codex2", "codex1", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(newer["status"], "DESTINATION_NEWER")
+
+        result = apply_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(result["status"], "INTEGRITY_VERIFIED")
+        self.assertEqual(result["mode"], "fast_forward")
+        self.assertEqual(dest.read_bytes(), source.read_bytes())
+        self.assertTrue(result["backup_references"])
+        self.assertEqual(Path(result["backup_references"][0]["backup"]).read_bytes(), older)
+
+        rolled = apply_rollback(self.paths, result["migration_id"], check_processes=False)
+        self.assertEqual(rolled["status"], "ROLLED_BACK")
+        self.assertEqual(dest.read_bytes(), older)
+        self.assertNotEqual(source.read_bytes(), older)
+
+        self._append_record(dest, "dest-diverged")
+        conflict = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(conflict["status"], "CONFLICT")
+        with self.assertRaises(BlockedError):
+            apply_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+
+    def test_fast_forward_refuses_changed_destination(self) -> None:
+        source = self.add_single()
+        dest = self.home2 / source.relative_to(self.home1)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(source.read_bytes())
+        os.chmod(dest, 0o600)
+        before = dest.read_bytes()
+        self._append_record(source, "ahead")
+        with self.assertRaises(IntegrityError):
+            apply_migration(
+                self.paths,
+                "codex1",
+                "codex2",
+                SESSION_A,
+                home_root=self.root,
+                check_processes=False,
+                fault="dest_changed",
+            )
+        self.assertEqual(dest.read_bytes(), before)
 
 
 class TestUnsupportedVersion(Lab):

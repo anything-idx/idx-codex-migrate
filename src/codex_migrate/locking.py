@@ -70,18 +70,33 @@ def _comm(pid: str) -> str:
         return ""
 
 
+def _script_name(cmdline: str) -> str:
+    parts = cmdline.split()
+    if not parts:
+        return ""
+    first = Path(parts[0]).name
+    if first in {"python", "python3"} or first.startswith("python3."):
+        if len(parts) > 1 and not parts[1].startswith("-"):
+            return Path(parts[1]).name
+    return first
+
+
+def _is_migrate_tool(cmdline: str, comm: str = "") -> bool:
+    names = {comm, _script_name(cmdline), Path(cmdline.split(" ", 1)[0]).name if cmdline else ""}
+    return any(name == "codex-migrate" or name.startswith("codex-migrate") for name in names)
+
+
 def _looks_like_codex(cmdline: str, comm: str = "") -> bool:
-    if comm == "codex" or comm.startswith("codex-"):
+    """Match a Codex executable. A profile argument named codex is not enough."""
+    if _is_migrate_tool(cmdline, comm):
+        return False
+    if comm == "codex" or (comm.startswith("codex-") and comm != "codex-migrate"):
         return True
-    first = cmdline.split(" ", 1)[0]
-    base = Path(first).name
-    if base == "codex" or base.startswith("codex-"):
+    name = _script_name(cmdline)
+    if name == "codex" or name.startswith("codex-"):
         return True
-    if first.endswith("/codex") or "/bin/codex" in first:
-        return True
-    if cmdline.rstrip().endswith("/codex") or "/codex " in cmdline:
-        return True
-    if cmdline.startswith("codex ") or " codex " in f" {cmdline} ":
+    first = cmdline.split(" ", 1)[0] if cmdline else ""
+    if first.endswith("/codex") or first.endswith("/bin/codex"):
         return True
     return False
 
@@ -105,6 +120,8 @@ def codex_processes_for_home(codex_home: str) -> list[dict]:
         return found
     for entry in proc.iterdir():
         if not entry.name.isdigit():
+            continue
+        if entry.name == str(os.getpid()):
             continue
         cmdline = _cmdline(entry.name)
         if not cmdline or not _looks_like_codex(cmdline, _comm(entry.name)):
@@ -165,6 +182,10 @@ def classify_process(cmdline: str) -> str:
         return "app-server"
     if "codex-code-mode-host" in cmdline or " code-mode-host" in text:
         return "helper"
+    if " --version " in text or cmdline.rstrip().endswith("--version"):
+        return "probe"
+    if " --help " in text or cmdline.rstrip().endswith("--help"):
+        return "probe"
     return "tui"
 
 

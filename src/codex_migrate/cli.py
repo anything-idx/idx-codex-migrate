@@ -225,10 +225,10 @@ def interactive() -> int:
         check_processes=_check_processes(),
     )
     print(json.dumps({"status": plan["status"], "reasons": plan["reasons"], "workspace": plan["workspace"]}, indent=2))
-    if plan["status"] != "READY":
-        print("Migration is not READY. No data was written.")
-        return 3 if plan["status"] == "BLOCKED" else 4
-    confirm = _ask("Type APPLY to migrate, anything else cancels: ")
+    if plan["status"] not in {"READY", "FAST_FORWARD"}:
+        print("Migration is not READY or FAST_FORWARD. No data was written.")
+        return 3 if plan["status"] in {"BLOCKED", "CONFLICT", "DESTINATION_NEWER", "ALREADY_SYNCED"} else 4
+    confirm = _ask("Type APPLY to migrate or fast-forward, anything else cancels: ")
     if confirm != "APPLY":
         print("Cancelled. No data was written.")
         return EXIT_OK

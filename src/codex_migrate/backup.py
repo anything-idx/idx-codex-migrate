@@ -23,11 +23,11 @@ def backup_existing(paths: RuntimePaths, migration_id: str, files: list[Path]) -
     target.mkdir(parents=True, exist_ok=True)
     chmod_sensitive_dir(target)
     records: list[dict] = []
-    for source in files:
+    for index, source in enumerate(files):
         assert_not_credential(source)
         if not source.exists():
             continue
-        dest = target / source.name
+        dest = target / f"{index:02d}-{source.name}"
         shutil.copy2(source, dest)
         chmod_sensitive_file(dest)
         records.append(
