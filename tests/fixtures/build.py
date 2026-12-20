@@ -7,6 +7,7 @@ from pathlib import Path
 SESSION_A = "11111111-1111-4111-8111-111111111111"
 SESSION_B = "22222222-2222-4222-8222-222222222222"
 SESSION_PARENT = "33333333-3333-4333-8333-333333333333"
+BRANCH = "44444444-4444-4444-8444-444444444444"
 
 
 def write_profiles(root: Path, names: dict[str, Path]) -> Path:
@@ -27,8 +28,11 @@ def make_home(root: Path, name: str) -> Path:
     return home
 
 
-def rollout_path(home: Path, uuid: str, stamp: str = "2026-12-20T07-02-18") -> Path:
-    return home / "sessions" / "2026" / "12" / "20" / f"rollout-{stamp}-{uuid}.jsonl"
+def rollout_path(
+    home: Path, uuid: str, stamp: str = "2026-12-20T07-02-18", rollout_id: str | None = None
+) -> Path:
+    name = f"{uuid}_{rollout_id}" if rollout_id else uuid
+    return home / "sessions" / "2026" / "12" / "20" / f"rollout-{stamp}-{name}.jsonl"
 
 
 def write_rollout(
@@ -39,16 +43,17 @@ def write_rollout(
     title: str = "synthetic session",
     compacted: bool = False,
     compacted_legacy: bool = False,
-    history_base: str | None = None,
+    history_base: dict | None = None,
+    rollout_id: str | None = None,
+    cli_version: str = "0.179.0",
     forked_from_id: str | None = None,
     turn_end: str | None = "task_complete",
     extra: list[dict] | None = None,
-    corrupt: bool = False,
     account_scoped: bool = False,
     creator_user_id: str = "user-synthetic-source",
     stamp: str = "2026-12-20T07-02-18",
 ) -> Path:
-    path = rollout_path(home, uuid, stamp=stamp)
+    path = rollout_path(home, uuid, stamp, rollout_id)
     meta = {
         "timestamp": "2026-12-20T00:02:18.000Z",
         "type": "session_meta",
@@ -57,7 +62,7 @@ def write_rollout(
             "timestamp": "2026-12-20T00:02:18.000Z",
             "cwd": cwd,
             "originator": "codex_cli_rs",
-            "cli_version": "0.179.0",
+            "cli_version": cli_version,
             "model_provider": "openai",
             "history_mode": "paginated",
             "account_scoped": account_scoped,
@@ -114,8 +119,6 @@ def write_rollout(
             }
         )
     lines = [json.dumps(item, separators=(",", ":")) for item in records]
-    if corrupt:
-        lines.append("{not-json")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
     index = home / "session_index.jsonl"

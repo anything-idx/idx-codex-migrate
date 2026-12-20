@@ -3,7 +3,7 @@
 ## Boundaries
 
 - Profiles stay isolated by `CODEX_HOME`.
-- The tool copies rollout files only.
+- The tool copies rollout files and the display index rows that belong to them. It changes no other Codex data.
 - `auth.json`, access tokens, refresh tokens, and credential files are not read, printed, copied, or backed up.
 - `creator_user_id`, `creator_account_id`, and `account_scoped` are not rewritten.
 - Feature flags are not changed to bypass account checks.
@@ -19,7 +19,8 @@ Sharing a workspace does not imply permission to share session data across user 
 - World-writable rollout files are rejected.
 - A new destination file is written to a private staging file and published with a hard link, which never overwrites.
 - Rollback targets must stay inside the recorded profile home, and backups inside the backup directory.
-- Fast-forward may replace an existing destination rollout only when that file is a byte prefix of the source, after a backup, and only if the destination hash is unchanged at commit.
+- An existing destination rollout is replaced only when the source contains all of its conversation, after a backup, and only if its hash is unchanged at commit. There is no force option.
+- Database changes are limited to the rows of the migrated session and run in one transaction.
 - Sensitive runtime directories are `0700`. Sensitive files are `0600`.
 
 ## Logging
@@ -28,7 +29,7 @@ Logs record migration IDs, profile names, session UUIDs, and status. They do not
 
 ## Process safety
 
-The tool inspects `/proc`. Processes are matched by executable and arguments. Prompt text is never used or printed. It does not kill processes, delete writer locks, or restart app-server. A migration lock is not evidence that Codex has stopped writing.
+The tool holds the Codex writer lock of the session while it writes. It also inspects `/proc` for processes that have the rollout open for writing. It does not kill processes, break held locks, or restart app-server.
 
 ## Production verification boundary
 

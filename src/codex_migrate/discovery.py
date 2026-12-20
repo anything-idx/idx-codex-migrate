@@ -2,31 +2,58 @@ from __future__ import annotations
 
 import json
 import os
-import re
+from dataclasses import dataclass
 from pathlib import Path
 
+from .codex_state import selected_rollout
 from .errors import MigrateError, UsageError
-from .locking import writer_lock_present
+from .locking import writer_lock_held
 from .profiles import Profile
-from .security import UUID_RE, assert_no_traversal, require_uuid
+from .rollout import ACTIVE_DIR, ARCHIVED_DIR, RolloutFile
+from .security import assert_no_traversal, require_uuid
 from .session import BLOCKED, UNSUPPORTED, SessionInfo, inspect_session
 
-ACTIVE_DIR = "sessions"
-ARCHIVED_DIR = "archived_sessions"
-ROLLOUT_RE = re.compile(
-    rf"rollout-.+-({UUID_RE.pattern})(?:_[0-9a-fA-F-]+)?\.jsonl(?:\.zst)?"
-)
+
+@dataclass(frozen=True)
+class SessionFiles:
+    rollouts: list[RolloutFile]
+    selected: RolloutFile
 
 
-def _group_rollouts(root: Path) -> dict[str, list[Path]]:
-    grouped: dict[str, list[Path]] = {}
-    if root.is_symlink():
-        return grouped
-    for path in sorted(root.rglob("rollout-*")):
-        match = ROLLOUT_RE.fullmatch(path.name)
-        if match and not path.is_symlink() and path.is_file():
-            grouped.setdefault(match.group(1).lower(), []).append(path)
-    return grouped
+def index_rollouts(home: Path) -> dict[str, RolloutFile]:
+    index: dict[str, RolloutFile] = {}
+    for root in (home / ACTIVE_DIR, home / ARCHIVED_DIR):
+        if root.is_symlink():
+            continue
+        for path in sorted(root.rglob("rollout-*")):
+            rollout = RolloutFile.parse(path)
+            if rollout and not path.is_symlink() and path.is_file():
+                index.setdefault(rollout.rollout_id, rollout)
+    return index
+
+
+def session_rollouts(index: dict[str, RolloutFile]) -> dict[str, list[RolloutFile]]:
+    sessions: dict[str, list[RolloutFile]] = {}
+    for rollout in sorted(index.values(), key=lambda item: item.plain_name):
+        sessions.setdefault(rollout.thread_id, []).append(rollout)
+    return sessions
+
+
+def session_files(home: Path, uuid: str, index: dict[str, RolloutFile]) -> SessionFiles | None:
+    rollouts = session_rollouts(index).get(uuid)
+    return _select(home, uuid, rollouts) if rollouts else None
+
+
+def _select(home: Path, uuid: str, rollouts: list[RolloutFile]) -> SessionFiles:
+    selected = rollouts[-1]
+    if len(rollouts) > 1:
+        row = selected_rollout(home, uuid)
+        current = RolloutFile.parse(row.path) if row else None
+        selected = next(
+            (item for item in rollouts if current and item.rollout_id == current.rollout_id),
+            selected,
+        )
+    return SessionFiles(rollouts, selected)
 
 
 def _index_titles(home: Path) -> dict[str, str]:
@@ -45,44 +72,48 @@ def _index_titles(home: Path) -> dict[str, str]:
             continue
         if not isinstance(item, dict):
             continue
-        session_id = item.get("id") or item.get("session_id") or item.get("thread_id")
-        title = item.get("thread_name") or item.get("title") or item.get("name")
+        session_id = item.get("id")
+        title = item.get("thread_name")
         if isinstance(session_id, str) and isinstance(title, str):
             titles[session_id.lower()] = title
     return titles
 
 
-def find_rollouts(home: Path, uuid: str) -> tuple[list[Path], bool]:
-    active = _group_rollouts(home / ACTIVE_DIR).get(uuid)
-    if active:
-        return active, False
-    archived = _group_rollouts(home / ARCHIVED_DIR).get(uuid, [])
-    return archived, bool(archived)
-
-
 def _load(
-    profile: Profile, uuid: str, rollouts: list[Path], archived: bool, titles: dict[str, str]
+    profile: Profile,
+    uuid: str,
+    rollouts: list[RolloutFile],
+    index: dict[str, RolloutFile],
+    titles: dict[str, str],
 ) -> SessionInfo:
     home = Path(profile.codex_home)
-    for path in rollouts:
-        assert_no_traversal(path, home)
+    files = _select(home, uuid, rollouts)
+    for rollout in files.rollouts:
+        assert_no_traversal(rollout.path, home)
     return inspect_session(
         profile=profile.name,
-        uuid=uuid,
-        rollouts=rollouts,
-        writer_lock=writer_lock_present(home, uuid),
-        archived=archived,
+        home=home,
+        rollouts=files.rollouts,
+        selected=files.selected,
+        index=index,
+        writer_lock=writer_lock_held(home, uuid),
         title_hint=titles.get(uuid),
     )
 
 
 def _load_or_report(
-    profile: Profile, uuid: str, rollouts: list[Path], archived: bool, titles: dict[str, str]
+    profile: Profile,
+    uuid: str,
+    rollouts: list[RolloutFile],
+    index: dict[str, RolloutFile],
+    titles: dict[str, str],
 ) -> SessionInfo:
     try:
-        return _load(profile, uuid, rollouts, archived, titles)
+        return _load(profile, uuid, rollouts, index, titles)
     except (MigrateError, OSError) as exc:
-        locked = writer_lock_present(Path(profile.codex_home), uuid)
+        home = Path(profile.codex_home)
+        paths = [item.path for item in rollouts]
+        locked = writer_lock_held(home, uuid)
         return SessionInfo(
             uuid=uuid,
             profile=profile.name,
@@ -90,36 +121,41 @@ def _load_or_report(
             compatibility=BLOCKED if locked else UNSUPPORTED,
             title=titles.get(uuid),
             writer_lock=locked,
-            archived=archived,
+            archived=all(path.is_relative_to(home / ARCHIVED_DIR) for path in paths),
             reasons=[str(exc)],
-            rollout_paths=[str(path) for path in rollouts],
+            rollout_paths=[str(path) for path in paths],
         )
 
 
 def list_sessions(
-    profile: Profile,
-    *,
-    cwd: str | None = None,
-    include_archived: bool = False,
+    profile: Profile, *, cwd: str | None = None, include_archived: bool = False
 ) -> list[SessionInfo]:
     home = Path(profile.codex_home)
     titles = _index_titles(home)
-    active = _group_rollouts(home / ACTIVE_DIR)
-    archived = _group_rollouts(home / ARCHIVED_DIR) if include_archived else {}
+    index = index_rollouts(home)
+    active = home / ACTIVE_DIR
     sessions = [
-        _load_or_report(profile, uuid, rollouts, uuid not in active, titles)
-        for uuid, rollouts in (archived | active).items()
+        _load_or_report(profile, uuid, rollouts, index, titles)
+        for uuid, rollouts in session_rollouts(index).items()
+        if include_archived or any(item.path.is_relative_to(active) for item in rollouts)
     ]
     if cwd:
-        wanted = os.path.realpath(cwd)
-        sessions = [item for item in sessions if item.cwd and os.path.realpath(item.cwd) == wanted]
-    return sorted(sessions, key=lambda item: item.updated or "", reverse=True)
+        target = os.path.realpath(cwd)
+        sessions = [item for item in sessions if item.cwd and os.path.realpath(item.cwd) == target]
+    return sorted(sessions, key=lambda item: (item.updated or "", item.uuid), reverse=True)
+
+
+def find_session(
+    profile: Profile, uuid: str
+) -> tuple[list[RolloutFile], dict[str, RolloutFile]]:
+    index = index_rollouts(Path(profile.codex_home))
+    rollouts = session_rollouts(index).get(uuid)
+    if not rollouts:
+        raise UsageError(f"session {uuid} not found in profile {profile.name}")
+    return rollouts, index
 
 
 def load_session(profile: Profile, uuid: str) -> SessionInfo:
     uuid = require_uuid(uuid)
-    home = Path(profile.codex_home)
-    rollouts, archived = find_rollouts(home, uuid)
-    if not rollouts:
-        raise UsageError(f"session {uuid} not found in profile {profile.name}")
-    return _load(profile, uuid, rollouts, archived, _index_titles(home))
+    rollouts, index = find_session(profile, uuid)
+    return _load(profile, uuid, rollouts, index, _index_titles(Path(profile.codex_home)))

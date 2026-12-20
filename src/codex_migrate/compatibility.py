@@ -51,3 +51,18 @@ def version_issue(version: str) -> str | None:
         f"Codex CLI {version} is not in the compatibility matrix "
         f"({', '.join(sorted(SUPPORTED_VERSIONS))})"
     )
+
+
+def _release(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.split(r"[-+]", version)[0].split("."))
+
+
+def session_version_issue(created_with: str | None, installed: str) -> str | None:
+    if not created_with or not VERSION_RE.fullmatch(created_with):
+        return None
+    if _release(created_with) <= _release(installed):
+        return None
+    return (
+        f"session was created by Codex {created_with}, newer than the installed {installed}; "
+        "use a tool release that supports that version"
+    )

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .backups import apply_prune, list_backups, plan_prune
 from .discovery import list_sessions, load_session
 from .errors import (
     EXIT_BLOCKED,
@@ -17,14 +18,16 @@ from .errors import (
     MigrateError,
     UsageError,
 )
-from .manifests import list_history
+from .manifests import VERIFIED, list_history
 from .migration import APPLY_STATUSES, apply_migration, plan_migration, verify_destination
 from .paths import runtime_paths
 from .profiles import doctor, get_profile, list_profiles
 from .rollback import apply_rollback, plan_rollback
+from .sync import ALREADY_SYNCED
 from .workspace import inspect_workspace
 
 MIGRATE = "migrate"
+MAX_PRUNE_DAYS = 36500
 COMMANDS_HELP = """commands:
   doctor
   profiles
@@ -34,6 +37,8 @@ COMMANDS_HELP = """commands:
   verify PROFILE SESSION_UUID
   history
   rollback MIGRATION_ID --dry-run|--apply
+  backups
+  prune --older-than DAYS --dry-run|--apply
 
 Add --json anywhere for machine-readable output.
 Run without arguments for interactive mode."""
@@ -46,10 +51,6 @@ def _print(payload: object) -> None:
 def _home_root() -> Path | None:
     raw = os.environ.get("CODEX_MIGRATE_HOME_ROOT")
     return Path(raw) if raw else None
-
-
-def _check_processes() -> bool:
-    return os.environ.get("CODEX_MIGRATE_SKIP_PROCESS_CHECK") != "1"
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -85,7 +86,6 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             args.dest,
             args.session_uuid,
             home_root=_home_root(),
-            check_processes=_check_processes(),
         )
     )
     return EXIT_OK
@@ -96,7 +96,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         runtime_paths(), args.profile, args.session_uuid, home_root=_home_root()
     )
     _print(payload)
-    return EXIT_OK if payload["status"] == "INTEGRITY_VERIFIED" else EXIT_UNSUPPORTED
+    return EXIT_OK if payload["status"] == VERIFIED else EXIT_UNSUPPORTED
 
 
 def cmd_history(_: argparse.Namespace) -> int:
@@ -106,8 +106,25 @@ def cmd_history(_: argparse.Namespace) -> int:
 
 def cmd_rollback(args: argparse.Namespace) -> int:
     action = apply_rollback if args.apply else plan_rollback
-    _print(action(runtime_paths(), args.migration_id, check_processes=_check_processes()))
+    _print(action(runtime_paths(), args.migration_id))
     return EXIT_OK
+
+
+def cmd_backups(_: argparse.Namespace) -> int:
+    _print(list_backups(runtime_paths()))
+    return EXIT_OK
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    action = apply_prune if args.apply else plan_prune
+    _print(action(runtime_paths(), args.older_than))
+    return EXIT_OK
+
+
+def _days(value: str) -> int:
+    if not value.isdecimal() or int(value) > MAX_PRUNE_DAYS:
+        raise argparse.ArgumentTypeError(f"expected 0 to {MAX_PRUNE_DAYS} days")
+    return int(value)
 
 
 def _add_mode(parser: argparse.ArgumentParser) -> None:
@@ -140,12 +157,16 @@ def build_parser() -> tuple[argparse.ArgumentParser, set[str]]:
     command("doctor", cmd_doctor)
     command("profiles", cmd_profiles)
     command("history", cmd_history)
+    command("backups", cmd_backups)
     command("inspect", cmd_inspect, "profile", "session_uuid")
     command("verify", cmd_verify, "profile", "session_uuid")
     listing = command("list", cmd_list, "profile")
     listing.add_argument("--all", action="store_true")
     listing.add_argument("--cwd")
     _add_mode(command("rollback", cmd_rollback, "migration_id"))
+    prune = command("prune", cmd_prune)
+    prune.add_argument("--older-than", type=_days, required=True, metavar="DAYS")
+    _add_mode(prune)
     _add_mode(
         command(
             MIGRATE,
@@ -175,7 +196,7 @@ def _pick(prompt: str, items: list, label: str):
 
 def interactive() -> int:
     paths = runtime_paths()
-    options = {"home_root": _home_root(), "check_processes": _check_processes()}
+    options = {"home_root": _home_root()}
     print(f"codex-migrate {__version__}")
     profiles = list_profiles(paths, home_root=_home_root())
     if not profiles:
@@ -191,7 +212,11 @@ def interactive() -> int:
         print(f"{index}. {session.uuid} {session.compatibility} {session.title or '(untitled)'}")
     session = _pick("Session number: ", sessions, "session")
     plan = plan_migration(paths, source.name, dest.name, session.uuid, **options)
-    _print({key: plan[key] for key in ("session", "status", "reasons", "warnings", "workspace")})
+    shown = ("session", "status", "reasons", "warnings", "next_steps", "workspace")
+    _print({key: plan[key] for key in shown})
+    if plan["status"] == ALREADY_SYNCED:
+        print(f"Nothing to do. Native resume command:\n{plan['resume_command']}")
+        return EXIT_OK
     if plan["status"] not in APPLY_STATUSES:
         print("Migration is not READY or FAST_FORWARD. No data was written.")
         return EXIT_UNSUPPORTED if plan["status"] == "UNSUPPORTED" else EXIT_BLOCKED

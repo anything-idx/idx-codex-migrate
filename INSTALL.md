@@ -7,6 +7,8 @@ The CLI is installed at `/usr/local/bin/codex-migrate` and reads the source tree
 - Linux
 - Python 3.10 or newer, standard library only
 - `codex` CLI on `PATH`
+- `zstd` on `PATH`, only for compressed sessions
+- `bwrap` on `PATH`, only for `tests/native/run.sh`
 - root, for the planned install paths
 
 ## Install

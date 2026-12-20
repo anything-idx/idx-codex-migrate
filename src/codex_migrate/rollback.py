@@ -3,147 +3,200 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .discovery import find_rollouts
-from .errors import BlockedError
-from .integrity import assert_same_hash, sha256_file
-from .locking import MigrationLock, destination_conflict_reasons, writer_lock_present
-from .manifests import append_log, load_manifest, save_manifest
+from .codex_state import drop_stale_history, select_rollout, selected_rollout
+from .discovery import index_rollouts
+from .errors import BlockedError, IntegrityError
+from .locking import WRITER_ACTIVE, migration_lock, processes_writing, writer_lease
+from .locking import writer_lock_held
+from .manifests import ROLLED_BACK, append_log, backup_directory, load_manifest, save_manifest
 from .paths import RuntimePaths
-from .security import assert_no_traversal, assert_not_credential, require_uuid
-from .storage import fsync_directory, staged_copy
+from .rollout import RolloutFile, rollout_sha256
+from .security import assert_no_traversal, require_uuid
+from .storage import fsync_directory, staged_file
+from .sync import dependent_sessions
 
-FAST_FORWARD = "fast_forward"
+CHANGING_ACTIONS = {"delete", "restore"}
 LIMITATIONS = [
-    "Copy rollback removes only files created by this migration.",
-    "Fast-forward rollback restores the destination bytes saved before the update.",
-    "SQLite and session_index changes created later by native Codex are not edited.",
-    "If Codex already rebuilt metadata after resume, report that leftover state.",
+    "Files created by this migration are removed; replaced files get their previous bytes back.",
+    "Codex rebuilds its history index for restored files on the next resume.",
+    "Session list entries that native Codex created later are not edited.",
 ]
 
 
-def _backup_for(paths: RuntimePaths, manifest: dict, destination: Path) -> tuple[Path | None, str]:
-    for item in manifest["backup_references"]:
-        if item["source"] != str(destination):
+def _confined(path: str, home: Path) -> Path:
+    target = Path(path)
+    assert_no_traversal(target, home)
+    if RolloutFile.parse(target) is None:
+        raise BlockedError(f"not a rollout file: {target}")
+    return target
+
+
+def _backup_problem(paths: RuntimePaths, manifest: dict, item: dict, record: dict) -> str | None:
+    root = backup_directory(paths, manifest["migration_id"])
+    for reference in manifest["backup_references"]:
+        if reference["source"] != item["previous_path"]:
             continue
-        backup = Path(item["backup"])
-        assert_no_traversal(backup, paths.backup_dir)
+        backup = Path(reference["backup"])
+        assert_no_traversal(backup, root)
         if not backup.is_file():
             break
-        if sha256_file(backup) != manifest["previous_destination_sha256"]:
-            return None, "fast-forward backup hash mismatch"
-        return backup, ""
-    return None, "fast-forward backup is missing"
+        if rollout_sha256(backup) != item["previous_sha256"]:
+            return "backup hash mismatch"
+        record["backup"] = str(backup)
+        return None
+    return "backup is missing"
 
 
-def _plan_file(paths: RuntimePaths, manifest: dict, path: Path) -> tuple[dict, str | None]:
+def _plan_file(
+    paths: RuntimePaths, manifest: dict, item: dict, index: dict[str, RolloutFile]
+) -> tuple[dict, str | None]:
     home = Path(manifest["destination_home"])
-    fast_forward = manifest.get("mode") == FAST_FORWARD
-    assert_not_credential(path)
-    assert_no_traversal(path, home)
-    record = {"path": str(path), "exists": os.path.lexists(path), "sha256": None, "action": "refuse"}
-    if not record["exists"]:
-        if find_rollouts(home, require_uuid(manifest["session_uuid"]))[0]:
-            return record, "destination rollout was moved, archived, or compressed after migration"
-        if fast_forward:
+    path = _confined(item["destination"], home)
+    replaced = item["action"] == "replace"
+    previous = _confined(item["previous_path"], home) if replaced else None
+    record = {
+        "path": str(path),
+        "previous_path": item["previous_path"] if replaced else None,
+        "rollout_id": item["rollout_id"],
+        "kept_bytes": item["common_bytes"],
+        "sha256": None,
+        "action": "refuse",
+    }
+    present = index.get(item["rollout_id"])
+    if present is None:
+        if replaced:
             return record, "destination rollout is missing"
         record["action"] = "already_absent"
         return record, None
-    digest = record["sha256"] = sha256_file(path)
-    if fast_forward and digest == manifest["previous_destination_sha256"]:
+    digest = record["sha256"] = rollout_sha256(present.path)
+    if replaced and present.path == previous and digest == item["previous_sha256"]:
         record["action"] = "already_restored"
         return record, None
-    if digest != manifest["rollouts"][0]["sha256"]:
+    if present.path != path:
+        return record, "destination rollout was moved, archived, or compressed after migration"
+    if digest != item["sha256"]:
         return record, "destination rollout changed after migration; automatic rollback refused"
-    if not fast_forward:
+    planned = {other["rollout_id"] for other in manifest["rollouts"]}
+    users = dependent_sessions(index, item["rollout_id"], item["common_bytes"], planned)
+    if users:
+        return record, "history added after migration needs this file: " + ", ".join(users)
+    if not replaced:
         record["action"] = "delete"
         return record, None
-    backup, problem = _backup_for(paths, manifest, path)
-    if backup is None:
-        return record, problem
-    record.update(action="restore", backup=str(backup))
-    return record, None
+    foreign = previous != path and previous.exists()
+    if foreign and rollout_sha256(previous) != item["previous_sha256"]:
+        return record, "previous destination file exists with different content"
+    problem = _backup_problem(paths, manifest, item, record)
+    if problem is None:
+        record["action"] = "restore"
+    return record, problem
 
 
-def _activity_reasons(manifest: dict, check_processes: bool) -> list[str]:
-    home = manifest["destination_home"]
-    reasons = []
-    if writer_lock_present(Path(home), require_uuid(manifest["session_uuid"])):
-        reasons.append("destination writer lock is present")
-    if check_processes:
-        reasons += destination_conflict_reasons(home)
-    return reasons
+def _pointer_problem(manifest: dict) -> str | None:
+    if not manifest["pointer_changed"]:
+        return None
+    row = selected_rollout(Path(manifest["destination_home"]), manifest["session_uuid"])
+    if row and str(row.path) in manifest["selected_rollout"].values():
+        return None
+    return "Codex selected another rollout after migration; automatic rollback refused"
 
 
-def plan_rollback(
-    paths: RuntimePaths, migration_id: str, *, check_processes: bool = True
-) -> dict:
-    manifest = load_manifest(paths, migration_id)
-    mode = manifest.get("mode") or "copy"
-    targets = manifest.get("updated_files" if mode == FAST_FORWARD else "created_files") or []
-    reasons = []
+def _build_plan(paths: RuntimePaths, manifest: dict, locked: list[str]) -> dict:
+    targets = set(manifest["created_files"] + manifest["updated_files"])
+    items = [item for item in manifest["rollouts"] if item["destination"] in targets]
+    reasons = list(locked)
     files = []
-    if manifest["status"] == "ROLLED_BACK":
+    if manifest["status"] == ROLLED_BACK:
         reasons.append("migration already rolled back")
-    elif not targets:
+    elif len(items) != len(targets):
+        reasons.append("migration manifest lists files it did not plan")
+    elif not items and not manifest["pointer_changed"]:
         reasons.append("migration changed no destination files")
     else:
-        for target in targets:
-            record, problem = _plan_file(paths, manifest, Path(target))
+        index = index_rollouts(Path(manifest["destination_home"]))
+        for item in items:
+            record, problem = _plan_file(paths, manifest, item, index)
             files.append(record)
             if problem:
                 reasons.append(problem)
-    reasons += _activity_reasons(manifest, check_processes)
+        problem = _pointer_problem(manifest)
+        if problem:
+            reasons.append(problem)
+        writers = processes_writing([Path(item["destination"]) for item in items])
+        if writers:
+            reasons.append(
+                "a process is writing this session: " + ", ".join(map(str, writers))
+            )
     return {
         "status": "BLOCKED" if reasons else "READY",
-        "reasons": reasons,
-        "migration_id": migration_id,
+        "reasons": list(dict.fromkeys(reasons)),
+        "migration_id": manifest["migration_id"],
         "manifest_status": manifest["status"],
-        "mode": mode,
+        "mode": manifest["mode"],
         "files": files,
         "limitations": LIMITATIONS,
     }
 
 
-def _restore(path: Path, record: dict, manifest: dict, check_processes: bool) -> None:
-    with staged_copy(Path(record["backup"]), path) as staging:
-        assert_same_hash(staging, manifest["previous_destination_sha256"])
-        assert_same_hash(path, record["sha256"])
-        late = _activity_reasons(manifest, check_processes)
-        if late:
-            raise BlockedError("; ".join(late))
-        os.replace(staging, path)
+def plan_rollback(paths: RuntimePaths, migration_id: str) -> dict:
+    manifest = load_manifest(paths, migration_id)
+    home = Path(manifest["destination_home"])
+    held = writer_lock_held(home, require_uuid(manifest["session_uuid"]))
+    return _build_plan(paths, manifest, [WRITER_ACTIVE.format(home=home)] if held else [])
 
 
-def apply_rollback(
-    paths: RuntimePaths, migration_id: str, *, check_processes: bool = True
-) -> dict:
-    with MigrationLock(paths):
-        plan = plan_rollback(paths, migration_id, check_processes=check_processes)
+def _undo_file(home: Path, record: dict) -> None:
+    path = Path(record["path"])
+    rollout_id, kept = record["rollout_id"], record["kept_bytes"]
+    drop_stale_history(home, rollout_id, kept)
+    if record["action"] == "delete":
+        path.unlink()
+    else:
+        previous = Path(record["previous_path"])
+        with staged_file(Path(record["backup"]), previous) as staging:
+            os.replace(staging, previous)
+        if previous != path:
+            path.unlink()
+            fsync_directory(previous.parent)
+    fsync_directory(path.parent)
+    drop_stale_history(home, rollout_id, kept)
+
+
+def _undo_pointer(home: Path, manifest: dict) -> None:
+    pointer = manifest["selected_rollout"]
+    row = selected_rollout(home, manifest["session_uuid"])
+    if row and str(row.path) == pointer["selected"]:
+        select_rollout(
+            home, manifest["session_uuid"], Path(pointer["selected"]), Path(pointer["previous"])
+        )
+
+
+def _verify(plan: dict, manifest: dict) -> None:
+    expected = {item["rollout_id"]: item["previous_sha256"] for item in manifest["rollouts"]}
+    for record in plan["files"]:
+        if record["action"] == "restore":
+            if rollout_sha256(Path(record["previous_path"])) != expected[record["rollout_id"]]:
+                raise IntegrityError("restored rollout does not match its previous content")
+
+
+def apply_rollback(paths: RuntimePaths, migration_id: str) -> dict:
+    manifest = load_manifest(paths, migration_id)
+    home = Path(manifest["destination_home"])
+    if not home.is_dir():
+        raise BlockedError(f"destination profile home is missing: {home}")
+    with migration_lock(paths), writer_lease(home, require_uuid(manifest["session_uuid"])):
+        manifest = load_manifest(paths, migration_id)
+        plan = _build_plan(paths, manifest, [])
         if plan["status"] != "READY":
             raise BlockedError("; ".join(plan["reasons"]))
-        manifest = load_manifest(paths, migration_id)
+        if manifest["pointer_changed"]:
+            _undo_pointer(home, manifest)
         for record in plan["files"]:
-            path = Path(record["path"])
-            if record["action"] == "delete":
-                assert_same_hash(path, record["sha256"])
-                path.unlink()
-            elif record["action"] == "restore":
-                _restore(path, record, manifest, check_processes)
-            else:
-                continue
-            fsync_directory(path.parent)
-        restored = plan["mode"] == FAST_FORWARD
-        manifest["status"] = "ROLLED_BACK"
-        manifest["verification_status"] = (
-            "ROLLBACK_RESTORED" if restored else "ROLLBACK_FILES_REMOVED"
-        )
+            if record["action"] in CHANGING_ACTIONS:
+                _undo_file(home, record)
+        _verify(plan, manifest)
+        manifest["status"] = ROLLED_BACK
+        manifest["verification_status"] = "ROLLBACK_VERIFIED"
         save_manifest(paths, manifest)
         append_log(paths, f"migration {migration_id} rolled back")
-    plan["status"] = "ROLLED_BACK"
-    plan["note"] = (
-        "Fast-forward rollback restored the previous destination rollout."
-        if restored
-        else "Created rollout files were removed. "
-        "Native metadata created after resume, if any, was not modified."
-    )
-    return plan
+    return plan | {"status": ROLLED_BACK}

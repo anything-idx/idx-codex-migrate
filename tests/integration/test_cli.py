@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..fixtures.build import SESSION_A, SESSION_B, write_profiles
+from ..fixtures.build import SESSION_A, SESSION_B
 from ..support import Lab
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,8 +34,9 @@ class Cli(Lab):
         self.assertEqual(self.run_json(*migrate, "--dry-run")["status"], "READY")
         self.assertFalse((self.root / "state").exists())
         result = self.run_json(*migrate, "--apply")
-        self.assertEqual(result["status"], "INTEGRITY_VERIFIED")
-        self.run_cli(*migrate, "--apply", code=3)
+        self.assertEqual((result["status"], result["changed"]), ("INTEGRITY_VERIFIED", True))
+        repeated = self.run_json(*migrate, "--apply")
+        self.assertEqual((repeated["status"], repeated["changed"]), ("ALREADY_SYNCED", False))
         self.assertEqual(self.run_json("verify", "codex2", SESSION_A)["status"], "INTEGRITY_VERIFIED")
         self.assertEqual(len(self.run_json("history")), 1)
         migration_id = result["migration_id"]
@@ -45,19 +46,42 @@ class Cli(Lab):
         self.assertTrue(source.exists())
 
     def test_exit_codes(self):
-        self.add(compacted_legacy=True)
-        self.add(SESSION_B, corrupt=True)
-        apply = ("codex1", "codex2")
+        base = {"thread_id": SESSION_B, "end_byte_offset": 9}
+        self.add(history_base=base)
+        route = ("codex1", "codex2")
         self.run_cli("unknown", code=2)
         self.run_cli("inspect", "nobody", SESSION_A, code=2)
-        self.run_cli(*apply, SESSION_A, "--app", code=2)
-        self.run_cli(*apply, SESSION_A, "--apply", "--dry-run", code=2)
-        self.run_cli(*apply, SESSION_A, "--apply", code=4)
-        self.run_cli(*apply, SESSION_B, "--apply", code=5)
-        self.run_cli("rollback", "../x", "--apply", code=5)
-        self.add(stamp="2026-12-20T08-00-00")
+        self.run_cli(*route, SESSION_B, "--apply", code=2)
+        self.run_cli(*route, SESSION_A, "--app", code=2)
+        self.run_cli(*route, SESSION_A, "--apply", "--dry-run", code=2)
+        self.run_cli(*route, SESSION_A, "--apply", code=4)
         self.run_cli("verify", "codex1", SESSION_A, code=4)
+        self.add(SESSION_B).write_bytes(b"{broken")
+        self.run_cli(*route, SESSION_B, "--apply", code=5)
+        self.run_cli("rollback", "../x", "--apply", code=5)
         self.assertEqual(self.files(self.home2), [])
+
+    def test_conflict_exit_code(self):
+        source = self.add()
+        self.append(self.mirror(source), "right")
+        self.append(source, "left")
+        plan = self.run_json("codex1", "codex2", SESSION_A, "--dry-run")
+        self.assertEqual(plan["status"], "CONFLICT")
+        error = self.run_cli("codex1", "codex2", SESSION_A, "--apply", code=3).stderr
+        self.assertIn("Nothing was changed", error)
+
+    def test_backup_commands(self):
+        source = self.add()
+        self.mirror(source)
+        self.append(source, "ahead")
+        self.run_json("codex1", "codex2", SESSION_A, "--apply")
+        self.assertEqual(len(self.run_json("backups")["backups"]), 1)
+        self.assertEqual(self.run_json("prune", "--older-than", "30", "--dry-run")["remove"], [])
+        self.assertEqual(self.run_json("prune", "--older-than", "30", "--apply")["status"], "PRUNED")
+        for args in (("--older-than", "-1", "--apply"), ("--older-than", "1"), ("--apply",)):
+            with self.subTest(args=args):
+                self.run_cli("prune", *args, code=2)
+        self.assertEqual(len(self.run_json("backups")["backups"]), 1)
 
     def test_help_and_version(self):
         version = (ROOT / "VERSION").read_text()
@@ -76,6 +100,8 @@ class Cli(Lab):
                 self.assertIn("selection", self.run_cli(stdin=stdin, code=2).stderr)
         self.assertIn("codex resume", self.run_cli(stdin="1\n2\n1\nAPPLY\n").stdout)
         self.assertEqual(len(self.files(self.home2)), 1)
+        self.assertIn("Nothing to do", self.run_cli(stdin="1\n2\n1\n").stdout)
+        self.append(self.files(self.home2)[0], "newer")
         self.run_cli(stdin="1\n2\n1\n", code=3)
 
     def test_closed_pipe_is_quiet(self):
@@ -90,19 +116,3 @@ class Cli(Lab):
                 text=True,
             )
         self.assertEqual((result.returncode, result.stderr), (1, ""))
-
-    def test_tool_does_not_block_itself(self):
-        self.add()
-        dest = self.root / "operator" / ".codex"
-        (dest / "sessions").mkdir(parents=True)
-        write_profiles(self.root, {"codex1": self.home1, "codex": dest})
-        env = {"HOME": str(dest.parent), "CODEX_HOME": "", "CODEX_MIGRATE_SKIP_PROCESS_CHECK": "0"}
-        plan = self.run_json("codex1", "codex", SESSION_A, "--dry-run", **env)
-        self.assertEqual(plan["status"], "READY", plan["reasons"])
-
-    def test_running_codex_blocks_apply(self):
-        self.add()
-        env = {"CODEX_MIGRATE_SKIP_PROCESS_CHECK": "0"}
-        with self.codex_process("resume", CODEX_HOME=str(self.home2)):
-            self.run_cli("codex1", "codex2", SESSION_A, "--apply", code=3, **env)
-        self.assertEqual(self.files(self.home2), [])

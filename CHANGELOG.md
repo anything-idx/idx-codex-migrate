@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.5.0 - 2026-12-20
+
+Upgrade notes:
+
+- No data conversion is needed. Profiles, state directory, and earlier manifests stay valid.
+- Scripts that treated exit code 3 as "already synced" must check `status` or `changed` instead.
+- Scripts that read `dependencies`, `dependency_graph`, `sync`, or the top-level `previous_destination_sha256` must use `ancestors` and the entries in `files` or `rollouts`.
+- Install `zstd` only if you need to migrate compressed sessions.
+
+Added:
+
+- Unlimited round trips of one session among any number of profiles. An existing copy at the destination never blocks by itself.
+- Compare histories by record when bytes differ. `CONFLICT` reports where the profiles diverged, what each side added, and what to do next.
+- Migrate reverted sessions with all their branches, and forked sessions whose parent session is already at the destination.
+- Read compressed `.jsonl.zst` rollouts on both sides through the `zstd` command. The source stays compressed. The destination receives a plain file, as native resume does.
+- `backups` reports backup sizes. `prune --older-than DAYS` removes backups of finished migrations on request.
+- Optional test suite that runs the real Codex binary offline in a sandbox: `tests/native/run.sh`.
+
+Fixed:
+
+- A settings change alone no longer causes a false `CONFLICT`. Codex records `thread_settings_applied` when settings change without new conversation.
+- Reset the Codex history index of a session when its rollout is replaced by different or shorter content. After a rollback, Codex used to show removed turns and hide new ones.
+- Select the right branch in the Codex state database when a session was reverted in the source profile.
+- Follow the archived state and path that the destination profile recorded for the session. An archived record without its file no longer makes a reported success impossible to resume.
+- Accept a session whose last turn never finished when no Codex process has it open. A crash used to block it forever.
+- Accept damaged or cut-off records. They are copied unchanged and reported. Codex skips them.
+
+Changed:
+
+- Hold the writer lock that Codex itself uses while copying and rolling back, on both profiles. Codex cannot open the session during the operation.
+- Block only when this session is open. Other sessions, an open Codex window, and an idle app-server no longer block.
+- `--apply` on an `ALREADY_SYNCED` session exits with 0 and reports `"changed": false`. It used to exit with 3.
+- Refuse a session created by a newer Codex version than the installed one.
+- A copy to a new location no longer stores a second copy of the rollout as backup. A fast-forward backs up only the replaced destination file.
+- Manifests use `schema: 2`. Manifests from earlier releases can still be rolled back.
+- `inspect` and plans replace `dependencies`, `dependency_graph`, and `sync` with `ancestors` and per-file details.
+
+Removed:
+
+- `CODEX_MIGRATE_SKIP_PROCESS_CHECK`. The narrower checks make it unnecessary.
+
 ## 0.4.0 - 2026-12-20
 
 Fixed:

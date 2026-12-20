@@ -9,10 +9,14 @@ from pathlib import Path
 
 from .errors import IntegrityError
 from .paths import RuntimePaths
+from .rollout import RolloutFile
+from .security import require_uuid
 from .storage import write_json_atomic
 
+SCHEMA = 2
 MIGRATION_ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
-REQUIRED_TEXT = ("destination_home", "session_uuid", "status")
+ROLLED_BACK = "ROLLED_BACK"
+VERIFIED = "INTEGRITY_VERIFIED"
 
 
 def utc_now() -> str:
@@ -23,14 +27,87 @@ def new_migration_id() -> str:
     return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
 
 
-def _manifest_path(paths: RuntimePaths, migration_id: str) -> Path:
+def _checked_id(migration_id: str) -> str:
     if not MIGRATION_ID_RE.fullmatch(migration_id):
         raise IntegrityError(f"invalid migration ID: {migration_id}")
-    return paths.migration_dir / f"{migration_id}.json"
+    return migration_id
+
+
+def _manifest_path(paths: RuntimePaths, migration_id: str) -> Path:
+    return paths.migration_dir / f"{_checked_id(migration_id)}.json"
+
+
+def backup_directory(paths: RuntimePaths, migration_id: str) -> Path:
+    return paths.backup_dir / _checked_id(migration_id)
 
 
 def save_manifest(paths: RuntimePaths, manifest: dict) -> None:
     write_json_atomic(_manifest_path(paths, manifest["migration_id"]), manifest)
+
+
+def _upgrade(manifest: dict) -> dict:
+    rollout = manifest["rollouts"][0]
+    destination = rollout["destination"]
+    parsed = RolloutFile.parse(Path(destination))
+    if parsed is None:
+        raise ValueError("unknown rollout name")
+    replaced = manifest.get("mode") == "fast_forward"
+    backups = manifest.get("backup_references") or []
+    common = next(
+        (Path(item["backup"]).stat().st_size for item in backups
+         if item["source"] == destination and Path(item["backup"]).is_file()),
+        0,
+    )
+    item = {
+        "rollout_id": parsed.rollout_id,
+        "action": "replace" if replaced else "create",
+        "destination": destination,
+        "sha256": rollout["sha256"],
+        "common_bytes": common if replaced else 0,
+        "previous_path": destination if replaced else None,
+        "previous_sha256": manifest["previous_destination_sha256"] if replaced else None,
+    }
+    return manifest | {
+        "schema": SCHEMA,
+        "mode": manifest.get("mode") or "copy",
+        "rollouts": [item],
+        "updated_files": manifest.get("updated_files") or [],
+        "selected_rollout": None,
+        "pointer_changed": False,
+        "backup_references": backups,
+    }
+
+
+def _valid_rollout(item: dict) -> bool:
+    text = ["rollout_id", "destination", "sha256"]
+    if item["action"] == "replace":
+        text += ["previous_path", "previous_sha256"]
+    return (
+        item["action"] in ("create", "replace")
+        and type(item["common_bytes"]) is int
+        and all(isinstance(item[key], str) for key in text)
+    )
+
+
+def _valid(manifest: dict, migration_id: str) -> bool:
+    require_uuid(manifest["session_uuid"])
+    pointer = manifest["selected_rollout"]
+    return (
+        manifest["migration_id"] == migration_id
+        and isinstance(manifest["destination_home"], str)
+        and isinstance(manifest["status"], str)
+        and all(_valid_rollout(item) for item in manifest["rollouts"])
+        and all(isinstance(manifest[key], list) for key in ("created_files", "updated_files"))
+        and all(
+            isinstance(item["source"], str) and isinstance(item["backup"], str)
+            for item in manifest["backup_references"]
+        )
+        and isinstance(manifest["pointer_changed"], bool)
+        and (
+            pointer is None
+            or all(isinstance(pointer[key], str) for key in ("previous", "selected"))
+        )
+    )
 
 
 def load_manifest(paths: RuntimePaths, migration_id: str) -> dict:
@@ -39,12 +116,10 @@ def load_manifest(paths: RuntimePaths, migration_id: str) -> dict:
         raise IntegrityError(f"migration manifest not found: {migration_id}")
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        valid = (
-            manifest["migration_id"] == migration_id
-            and all(isinstance(manifest[key], str) for key in REQUIRED_TEXT)
-            and isinstance(manifest["rollouts"][0]["sha256"], str)
-        )
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        if manifest.get("schema", 1) == 1:
+            manifest = _upgrade(manifest)
+        valid = manifest["schema"] == SCHEMA and _valid(manifest, migration_id)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, IntegrityError) as exc:
         raise IntegrityError(f"migration manifest is corrupted: {migration_id}") from exc
     if not valid:
         raise IntegrityError(f"migration manifest is corrupted: {migration_id}")

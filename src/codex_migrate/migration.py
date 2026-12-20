@@ -5,115 +5,52 @@ import shlex
 from pathlib import Path
 
 from . import __version__
-from .backup import backup_files
-from .compatibility import detect_codex_version, version_issue
-from .dependency import build_graph
-from .discovery import ARCHIVED_DIR, find_rollouts, load_session
+from .codex_state import copy_history, drop_stale_history, select_rollout
+from .compatibility import detect_codex_version, session_version_issue, version_issue
+from .discovery import find_session, index_rollouts, load_session
 from .errors import BlockedError, IntegrityError, UnsupportedError
-from .integrity import assert_same_hash, rollout_relation, sha256_file
-from .locking import (
-    MigrationLock,
-    destination_conflict_reasons,
-    source_conflict_reasons,
-    writer_lock_present,
+from .locking import migration_lock, processes_writing, writer_lease, writer_lock_held
+from .manifests import (
+    SCHEMA,
+    VERIFIED,
+    append_log,
+    backup_directory,
+    new_migration_id,
+    save_manifest,
+    utc_now,
 )
-from .manifests import append_log, new_migration_id, save_manifest, utc_now
 from .paths import RuntimePaths
-from .profiles import get_profile
-from .security import assert_no_traversal, assert_safe_permissions, require_uuid
-from .session import (
-    BLOCKED,
-    COMPRESSED_SUFFIX,
-    UNSUPPORTED,
-    WRITER_LOCK_REASON,
-    SessionInfo,
-    scan_rollout,
-)
-from .storage import fsync_directory, publish_new, staged_copy
+from .profiles import Profile, get_profile
+from .rollout import rollout_sha256
+from .security import require_uuid
+from .session import UNSUPPORTED
+from .storage import copy_private, fsync_directory, publish_new, staged_rollout
+from .sync import ALREADY_SYNCED, CONFLICT, DESTINATION_NEWER, FAST_FORWARD, READY, plan_sync
 from .workspace import inspect_workspace
 
-APPLY_STATUSES = {"READY", "FAST_FORWARD"}
-SYNC_STATES = {
-    "missing": ("READY", None),
-    "equal": ("ALREADY_SYNCED", "destination already matches source"),
-    "fast_forward": ("FAST_FORWARD", "destination rollout is an older prefix of source"),
-    "destination_newer": ("DESTINATION_NEWER", "destination rollout is newer than source"),
-    "conflict": ("CONFLICT", "source and destination rollouts diverged"),
-    "unsupported": ("UNSUPPORTED", None),
-}
+APPLY_STATUSES = {READY, FAST_FORWARD}
 ACCOUNT_NOTE = (
     "Account metadata is copied unchanged inside the rollout. "
     "This tool does not read auth.json and does not bypass account checks. "
     "If native resume rejects the session for account scope, stop."
 )
+CONFLICT_STEPS = [
+    "Nothing was changed. Both profiles keep their own complete history.",
+    "Compare source_only and destination_only in the files section to see what each side added.",
+    "Continue in the profile that holds the work you need, and keep using that copy.",
+    "If both sides matter, ask Codex in one profile to summarize its branch "
+    "and paste the summary into the other.",
+]
 
 
-def _activity_reasons(
-    source_home: Path,
-    dest_home: Path,
-    session_uuid: str,
-    source_rollouts: list[str],
-    check_processes: bool,
-) -> list[str]:
-    reasons = []
-    if writer_lock_present(source_home, session_uuid):
-        reasons.append(WRITER_LOCK_REASON)
-    if writer_lock_present(dest_home, session_uuid):
-        reasons.append("destination writer lock is present")
-    if check_processes:
-        reasons += source_conflict_reasons(str(source_home), source_rollouts)
-        reasons += destination_conflict_reasons(str(dest_home))
-    return reasons
-
-
-def _compare_destination(
-    session: SessionInfo, dest_home: Path, rollouts: list[Path]
-) -> tuple[dict, list[str]]:
-    sync = {
-        "relation": "missing",
-        "destination_path": None,
-        "destination_sha256": None,
-        "destination_size": None,
-    }
-    if not rollouts:
-        return sync, []
-    sync["relation"] = "unsupported"
-    if len(rollouts) > 1:
-        return sync, ["destination has multiple rollout files"]
-    if rollouts[0].suffix == COMPRESSED_SUFFIX:
-        return sync, ["destination rollout is compressed"]
-    if session.sha256 is None:
-        return sync, ["destination already has this session UUID"]
-    path = rollouts[0]
-    assert_no_traversal(path, dest_home)
-    assert_safe_permissions(path)
-    sync.update(
-        relation=rollout_relation(Path(session.rollout_paths[0]), path),
-        destination_path=str(path),
-        destination_sha256=scan_rollout(path).sha256,
-        destination_size=path.stat().st_size,
-    )
-    return sync, []
-
-
-def _plan_files(
-    session: SessionInfo, source_home: Path, dest_home: Path, existing: str | None
-) -> list[dict]:
-    files = []
-    for path in map(Path, session.rollout_paths):
-        assert_no_traversal(path, source_home)
-        assert_safe_permissions(path)
-        relative = path.relative_to(source_home)
-        files.append(
-            {
-                "relative": str(relative),
-                "source": str(path),
-                "destination": existing or str(dest_home / relative),
-                "sha256": session.sha256 or sha256_file(path),
-                "size": path.stat().st_size,
-            }
-        )
-    return files
+def _profiles(
+    paths: RuntimePaths, source_name: str, dest_name: str, home_root: Path | None
+) -> tuple[Profile, Profile]:
+    source = get_profile(paths, source_name, home_root=home_root)
+    dest = get_profile(paths, dest_name, home_root=home_root)
+    if Path(source.codex_home).resolve() == Path(dest.codex_home).resolve():
+        raise BlockedError("source and destination CODEX_HOME must differ")
+    return source, dest
 
 
 def _crosses_symlink(path: Path, home: Path) -> bool:
@@ -121,70 +58,65 @@ def _crosses_symlink(path: Path, home: Path) -> bool:
     return any((home / part).is_symlink() for part in (relative, *relative.parents[:-1]))
 
 
-def _resume_command(cwd: str | None, dest_home: Path, session_uuid: str) -> str:
-    command = f"CODEX_HOME={shlex.quote(str(dest_home))} codex resume {session_uuid}"
-    return f"cd {shlex.quote(cwd)} && {command}" if cwd else command
+def _codex_command(home: Path, action: str, session_uuid: str) -> str:
+    return f"CODEX_HOME={shlex.quote(str(home))} codex {action} {session_uuid}"
 
 
-def plan_migration(
-    paths: RuntimePaths,
-    source_name: str,
-    dest_name: str,
-    session_uuid: str,
-    *,
-    home_root: Path | None = None,
-    check_processes: bool = True,
-) -> dict:
-    session_uuid = require_uuid(session_uuid)
-    source = get_profile(paths, source_name, home_root=home_root)
-    dest = get_profile(paths, dest_name, home_root=home_root)
+def _next_steps(status: str, source: Profile, dest: Profile, session_uuid: str) -> list[str]:
+    if status == CONFLICT:
+        return CONFLICT_STEPS
+    if status == DESTINATION_NEWER:
+        return [
+            "To bring the newer history back, run: "
+            f"codex-migrate {dest.name} {source.name} {session_uuid} --dry-run"
+        ]
+    return []
+
+
+def _build_plan(source: Profile, dest: Profile, session_uuid: str, locked: list[str]) -> dict:
     source_home = Path(source.codex_home)
     dest_home = Path(dest.codex_home)
-    if source_home.resolve() == dest_home.resolve():
-        raise BlockedError("source and destination CODEX_HOME must differ")
-
     detected = detect_codex_version()
     session = load_session(source, session_uuid)
-    dest_rollouts, _ = find_rollouts(dest_home, session_uuid)
-    sync, unsupported = _compare_destination(session, dest_home, dest_rollouts)
-    files = _plan_files(session, source_home, dest_home, sync["destination_path"])
-    graph = build_graph(session_uuid, session.dependencies)
+    sync = plan_sync(session, source_home, dest_home)
+    files = [item.to_dict() for item in sync.files]
 
-    blocked = _activity_reasons(
-        source_home, dest_home, session_uuid, session.rollout_paths, check_processes
-    )
-    if any(_crosses_symlink(Path(item["destination"]), dest_home) for item in files):
+    blocked = locked + sync.blocked
+    if any(_crosses_symlink(item.destination, dest_home) for item in sync.files):
         blocked.append("destination path crosses a symlink")
-    if session.compatibility == BLOCKED:
-        blocked = session.reasons + blocked
-    elif session.compatibility == UNSUPPORTED:
-        unsupported = session.reasons + unsupported
-    if graph["missing"]:
-        unsupported.append("missing dependency: " + ", ".join(graph["missing"]))
-    if graph["circular"]:
-        unsupported.append("circular dependency")
-    issue = version_issue(detected.version)
-    if issue:
-        unsupported.append(issue)
+    writers = processes_writing(
+        [item.path for side in sync.files for item in (side.source, side.current) if item]
+    )
+    if writers:
+        blocked.append("a process is writing this session: " + ", ".join(map(str, writers)))
+    unsupported = list(sync.unsupported)
+    if session.compatibility == UNSUPPORTED:
+        unsupported += session.reasons
+    issues = (
+        version_issue(detected.version),
+        session_version_issue(session.cli_version, detected.version),
+    )
+    unsupported += filter(None, issues)
 
-    status, sync_reason = SYNC_STATES[sync["relation"]]
+    status = sync.status
     if blocked:
         status = "BLOCKED"
     elif unsupported:
         status = "UNSUPPORTED"
-    reasons = blocked + unsupported + ([sync_reason] if sync_reason else [])
-
-    warnings = []
-    archived_root = dest_home / ARCHIVED_DIR
-    if any(Path(item["destination"]).is_relative_to(archived_root) for item in files):
+    warnings = list(sync.warnings)
+    if session.turn_status == "in_progress":
+        warnings.append("the last turn never finished; Codex shows it as interrupted after resume")
+    if session.unreadable_records:
         warnings.append(
-            "destination rollout is archived; before resume run: "
-            f"CODEX_HOME={shlex.quote(str(dest_home))} codex unarchive {session_uuid}"
+            f"{session.unreadable_records} unreadable records are copied unchanged; "
+            "Codex skips them"
         )
+    resume = _codex_command(dest_home, "resume", session_uuid)
     return {
         "status": status,
-        "reasons": list(dict.fromkeys(reasons)),
-        "warnings": warnings,
+        "reasons": list(dict.fromkeys(blocked + unsupported + sync.reasons)),
+        "warnings": list(dict.fromkeys(warnings)),
+        "next_steps": _next_steps(status, source, dest, session_uuid),
         "tool_version": __version__,
         "codex_cli": detected.raw,
         "codex_version": detected.version,
@@ -196,22 +128,42 @@ def plan_migration(
         "session": session.to_dict(),
         "workspace": inspect_workspace(session),
         "files": files,
-        "sync": sync,
-        "dependency_graph": graph,
-        "resume_command": _resume_command(session.cwd, dest_home, session_uuid),
+        "history_copies": sync.history_copies,
+        "selected_rollout": sync.pointer,
+        "resume_command": f"cd {shlex.quote(session.cwd)} && {resume}" if session.cwd else resume,
+        "unarchive_command": _codex_command(dest_home, "unarchive", session_uuid),
         "account_note": ACCOUNT_NOTE,
     }
+
+
+def plan_migration(
+    paths: RuntimePaths,
+    source_name: str,
+    dest_name: str,
+    session_uuid: str,
+    *,
+    home_root: Path | None = None,
+) -> dict:
+    session_uuid = require_uuid(session_uuid)
+    source, dest = _profiles(paths, source_name, dest_name, home_root)
+    locked = [
+        f"session is open in Codex in profile {profile.name}; close it there and retry"
+        for profile in (source, dest)
+        if writer_lock_held(Path(profile.codex_home), session_uuid)
+    ]
+    return _build_plan(source, dest, session_uuid, locked)
 
 
 def _require_applicable(plan: dict) -> None:
     if plan["status"] in APPLY_STATUSES:
         return
     error = UnsupportedError if plan["status"] == "UNSUPPORTED" else BlockedError
-    raise error("; ".join(plan["reasons"]))
+    raise error("; ".join(plan["reasons"] + plan["next_steps"]))
 
 
 def _new_manifest(plan: dict) -> dict:
     return {
+        "schema": SCHEMA,
         "migration_id": new_migration_id(),
         "tool_version": __version__,
         "codex_cli_version": plan["codex_cli"],
@@ -222,12 +174,12 @@ def _new_manifest(plan: dict) -> dict:
         "session_uuid": plan["session_uuid"],
         "workspace": plan["session"]["cwd"],
         "timestamp": utc_now(),
-        "rollouts": plan["files"],
-        "dependencies": plan["dependency_graph"]["edges"],
-        "mode": "fast_forward" if plan["status"] == "FAST_FORWARD" else "copy",
+        "mode": "fast_forward" if plan["status"] == FAST_FORWARD else "copy",
+        "rollouts": [item for item in plan["files"] if item["action"] != "keep"],
+        "selected_rollout": plan["selected_rollout"],
+        "pointer_changed": False,
         "created_files": [],
         "updated_files": [],
-        "previous_destination_sha256": plan["sync"]["destination_sha256"],
         "backup_references": [],
         "status": "STARTED",
         "verification_status": "NOT_RUN",
@@ -236,57 +188,96 @@ def _new_manifest(plan: dict) -> dict:
     }
 
 
-def _transfer(paths: RuntimePaths, manifest: dict, check_processes: bool) -> None:
-    rollout = manifest["rollouts"][0]
-    source = Path(rollout["source"])
-    dest = Path(rollout["destination"])
-    expected = rollout["sha256"]
-    previous = manifest["previous_destination_sha256"]
-    fast_forward = manifest["mode"] == "fast_forward"
-    target_key = "updated_files" if fast_forward else "created_files"
-    migration_id = manifest["migration_id"]
-
-    if fast_forward:
-        manifest["backup_references"] = backup_files(paths, migration_id, [dest, source])
-        if manifest["backup_references"][0]["sha256"] != previous:
-            raise IntegrityError("destination backup hash mismatch")
-    manifest["status"] = "COPYING"
-    save_manifest(paths, manifest)
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with staged_copy(source, dest) as staging:
-        assert_same_hash(staging, expected)
-        assert_same_hash(source, expected)
-        if fast_forward:
-            assert_same_hash(dest, previous)
-        elif find_rollouts(Path(manifest["destination_home"]), manifest["session_uuid"])[0]:
-            raise BlockedError("destination conflict appeared before commit")
-        late = _activity_reasons(
-            Path(manifest["source_home"]),
-            Path(manifest["destination_home"]),
-            manifest["session_uuid"],
-            [str(source)],
-            check_processes,
+def _back_up(paths: RuntimePaths, manifest: dict) -> None:
+    replaced = [item for item in manifest["rollouts"] if item["action"] == "replace"]
+    if not replaced:
+        return
+    target = backup_directory(paths, manifest["migration_id"])
+    target.mkdir(mode=0o700)
+    for item in replaced:
+        previous = Path(item["previous_path"])
+        backup = target / previous.name
+        copy_private(previous, backup)
+        if rollout_sha256(backup) != item["previous_sha256"]:
+            raise IntegrityError("destination changed while it was being backed up")
+        manifest["backup_references"].append(
+            {"source": str(previous), "backup": str(backup), "sha256": item["previous_sha256"]}
         )
-        if late:
-            raise BlockedError("; ".join(late))
-        manifest[target_key] = [str(dest)]
+    fsync_directory(target)
+
+
+def _publish(paths: RuntimePaths, manifest: dict, item: dict) -> None:
+    home = Path(manifest["destination_home"])
+    destination = Path(item["destination"])
+    previous = Path(item["previous_path"]) if item["previous_path"] else None
+    recorded = manifest["created_files" if item["action"] == "create" else "updated_files"]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with staged_rollout(Path(item["source"]), destination, item["sha256"]) as staging:
+        if previous and rollout_sha256(previous) != item["previous_sha256"]:
+            raise IntegrityError("destination changed during migration")
+        recorded.append(str(destination))
         save_manifest(paths, manifest)
+        drop_stale_history(home, item["rollout_id"], item["common_bytes"])
         try:
-            if fast_forward:
-                os.replace(staging, dest)
+            if previous == destination:
+                os.replace(staging, destination)
             else:
-                publish_new(staging, dest)
+                publish_new(staging, destination)
         except (OSError, BlockedError):
-            manifest[target_key] = []
+            recorded.remove(str(destination))
             raise
-    fsync_directory(dest.parent)
-    assert_same_hash(dest, expected)
-    assert_same_hash(source, expected)
-    if not fast_forward:
-        manifest["backup_references"] = backup_files(paths, migration_id, [dest])
-    manifest["status"] = "FILES_COPIED"
+    if previous and previous != destination:
+        previous.unlink()
+    fsync_directory(destination.parent)
+    drop_stale_history(home, item["rollout_id"], item["common_bytes"])
+
+
+def _transfer(paths: RuntimePaths, manifest: dict, history_copies: list[str]) -> None:
+    source_home = Path(manifest["source_home"])
+    home = Path(manifest["destination_home"])
+    session_uuid = manifest["session_uuid"]
+    _back_up(paths, manifest)
+    manifest["status"] = "COPYING"
+    for item in manifest["rollouts"]:
+        _publish(paths, manifest, item)
+    for rollout_id in history_copies:
+        copy_history(source_home, home, rollout_id)
+    pointer = manifest["selected_rollout"]
+    if pointer:
+        manifest["pointer_changed"] = True
+        save_manifest(paths, manifest)
+        select_rollout(home, session_uuid, Path(pointer["previous"]), Path(pointer["selected"]))
+
+
+def _verify_files(manifest: dict) -> None:
+    index = index_rollouts(Path(manifest["destination_home"]))
+    for item in manifest["rollouts"]:
+        rollout = index.get(item["rollout_id"])
+        if rollout is None or str(rollout.path) != item["destination"]:
+            raise IntegrityError("destination rollout is not visible to Codex")
+        if rollout_sha256(rollout.path) != item["sha256"]:
+            raise IntegrityError("destination SHA256 does not match expected value")
+
+
+def _execute(paths: RuntimePaths, plan: dict) -> dict:
+    manifest = _new_manifest(plan)
+    migration_id = manifest["migration_id"]
     save_manifest(paths, manifest)
+    route = f"{plan['source_profile']}->{plan['destination_profile']}"
+    append_log(paths, f"migration {migration_id} started {route} {plan['session_uuid']}")
+    try:
+        _transfer(paths, manifest, plan["history_copies"])
+        _verify_files(manifest)
+        manifest["status"] = manifest["verification_status"] = VERIFIED
+        save_manifest(paths, manifest)
+    except BaseException as exc:
+        manifest["status"] = "FAILED"
+        manifest["error"] = type(exc).__name__
+        save_manifest(paths, manifest)
+        append_log(paths, f"migration {migration_id} failed {type(exc).__name__}")
+        raise
+    append_log(paths, f"migration {migration_id} verified")
+    return manifest
 
 
 def apply_migration(
@@ -296,76 +287,47 @@ def apply_migration(
     session_uuid: str,
     *,
     home_root: Path | None = None,
-    check_processes: bool = True,
 ) -> dict:
-    with MigrationLock(paths):
-        plan = plan_migration(
-            paths,
-            source_name,
-            dest_name,
-            session_uuid,
-            home_root=home_root,
-            check_processes=check_processes,
-        )
+    session_uuid = require_uuid(session_uuid)
+    source, dest = _profiles(paths, source_name, dest_name, home_root)
+    find_session(source, session_uuid)
+    with (
+        migration_lock(paths),
+        writer_lease(Path(source.codex_home), session_uuid),
+        writer_lease(Path(dest.codex_home), session_uuid),
+    ):
+        plan = _build_plan(source, dest, session_uuid, [])
+        details = {
+            key: plan[key] for key in ("workspace", "warnings", "resume_command", "account_note")
+        }
+        if plan["status"] == ALREADY_SYNCED:
+            return {
+                "status": ALREADY_SYNCED,
+                "changed": False,
+                "migration_id": None,
+                "session_uuid": session_uuid,
+                "reasons": plan["reasons"],
+                "plan": details,
+            }
         _require_applicable(plan)
-        manifest = _new_manifest(plan)
-        migration_id = manifest["migration_id"]
-        save_manifest(paths, manifest)
-        append_log(
-            paths,
-            f"migration {migration_id} started {source_name}->{dest_name} {plan['session_uuid']}",
-        )
-        try:
-            _transfer(paths, manifest, check_processes)
-            verified = verify_destination(
-                paths,
-                dest_name,
-                session_uuid,
-                home_root=home_root,
-                expected_sha256=plan["files"][0]["sha256"],
-            )
-            if verified["status"] != "INTEGRITY_VERIFIED":
-                raise IntegrityError(verified["reason"])
-            manifest["status"] = manifest["verification_status"] = "INTEGRITY_VERIFIED"
-            save_manifest(paths, manifest)
-        except BaseException as exc:
-            manifest["status"] = "FAILED"
-            manifest["error"] = type(exc).__name__
-            save_manifest(paths, manifest)
-            append_log(paths, f"migration {migration_id} failed {type(exc).__name__}")
-            raise
-        append_log(paths, f"migration {migration_id} verified")
-    manifest["plan"] = {
-        key: plan[key] for key in ("workspace", "warnings", "resume_command", "account_note")
-    }
-    return manifest
+        manifest = _execute(paths, plan)
+    return manifest | {"changed": True, "plan": details}
 
 
 def verify_destination(
-    paths: RuntimePaths,
-    profile_name: str,
-    session_uuid: str,
-    *,
-    home_root: Path | None = None,
-    expected_sha256: str | None = None,
+    paths: RuntimePaths, profile_name: str, session_uuid: str, *, home_root: Path | None = None
 ) -> dict:
     session = load_session(get_profile(paths, profile_name, home_root=home_root), session_uuid)
-    if session.sha256 is None:
-        return {
-            "status": "UNSUPPORTED",
-            "reason": "verify checks one uncompressed rollout only",
-            "session": session.to_dict(),
-        }
-    if expected_sha256 and session.sha256 != expected_sha256:
-        raise IntegrityError("destination SHA256 does not match expected value")
+    verified = session.compatibility != UNSUPPORTED
     return {
-        "status": "INTEGRITY_VERIFIED",
+        "status": VERIFIED if verified else "UNSUPPORTED",
+        "reasons": session.reasons,
         "profile": profile_name,
         "session_uuid": session.uuid,
         "sha256": session.sha256,
         "session": session.to_dict(),
         "note": (
-            "File integrity is verified. Native resume and context preservation "
-            "are not verified by this command."
+            "The rollout and its history segments are readable. "
+            "Native resume is not executed by this command."
         ),
     }

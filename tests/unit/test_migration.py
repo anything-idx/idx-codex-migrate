@@ -5,32 +5,16 @@ import subprocess
 from pathlib import Path
 from unittest import mock
 
-from codex_migrate import migration, storage
-from codex_migrate.compatibility import parse_version
-from codex_migrate.errors import BlockedError, IntegrityError, UnsupportedError
+from codex_migrate import codex_state, migration, storage
+from codex_migrate.compatibility import parse_version, session_version_issue
+from codex_migrate.errors import BlockedError, IntegrityError, MigrateError, UnsupportedError
+from codex_migrate.errors import UsageError
 
-from ..fixtures.build import SESSION_A, SESSION_PARENT
-from ..support import Lab
+from ..fixtures.build import SESSION_A
+from ..support import Lab, compress
 
 
 class Planning(Lab):
-    def test_unsupported_sources(self):
-        cases = {
-            "not replayable": {"compacted_legacy": True},
-            "missing dependency": {"history_base": SESSION_PARENT},
-            "circular dependency": {"history_base": SESSION_A},
-            "forked_from_id": {"forked_from_id": SESSION_PARENT},
-        }
-        for reason, kwargs in cases.items():
-            with self.subTest(reason=reason):
-                self.add(**kwargs)
-                plan = self.plan()
-                self.assertEqual(plan["status"], "UNSUPPORTED")
-                self.assertIn(reason, "; ".join(plan["reasons"]))
-                with self.assertRaises(UnsupportedError):
-                    self.apply()
-        self.assertEqual(self.files(self.home2), [])
-
     def test_unsupported_version_is_reported_by_dry_run(self):
         self.add()
         for version in ("9.9.9", "0.179.0-alpha.1"):
@@ -39,21 +23,33 @@ class Planning(Lab):
                 with self.assertRaisesRegex(UnsupportedError, version):
                     self.apply()
 
+    def test_session_from_newer_codex_is_unsupported(self):
+        self.add(cli_version="0.180.0")
+        plan = self.plan()
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        self.assertIn("0.180.0", plan["reasons"][0])
+        for created in ("0.179.0", "0.99.9", "0.179.0-alpha.3", "", None, "dev"):
+            with self.subTest(created=created):
+                self.assertIsNone(session_version_issue(created, "0.179.0"))
+
+    def test_failing_codex_is_unsupported(self):
+        self.add()
+        for script in ("#!/bin/sh\necho codex-cli 0.179.0\nexit 1\n", "#!/bin/sh\n"):
+            self.codex.write_text(script)
+            with self.subTest(script=script), self.assertRaisesRegex(UnsupportedError, "failed"):
+                self.plan()
+
+    def test_unknown_session_leaves_no_trace(self):
+        with self.assertRaisesRegex(UsageError, "not found"):
+            self.apply()
+        self.assertFalse((self.home1 / "thread-writer-locks").exists())
+        self.assertFalse((self.root / "state").exists())
+
     def test_version_parsing(self):
         self.assertEqual(parse_version("codex-cli 0.179.0"), "0.179.0")
         self.assertEqual(parse_version("codex-cli 0.179.0-alpha.1 (x)"), "0.179.0-alpha.1")
         with self.assertRaises(UnsupportedError):
             parse_version("codex")
-
-    def test_compressed_or_duplicated_destination(self):
-        source = self.add()
-        dest = self.mirror(source)
-        compressed = dest.with_name(dest.name + ".zst")
-        dest.rename(compressed)
-        self.assertEqual(self.plan()["status"], "UNSUPPORTED")
-        compressed.rename(dest)
-        self.add(home=self.home2, stamp="2026-12-20T08-00-00")
-        self.assertEqual(self.plan()["status"], "UNSUPPORTED")
 
     def test_symlinked_destination_is_refused(self):
         source = self.add()
@@ -70,10 +66,14 @@ class Planning(Lab):
         (self.home2 / source.relative_to(self.home1)).symlink_to(self.root / "nowhere")
         self.assertEqual(self.plan()["status"], "BLOCKED")
 
-    def test_world_writable_source(self):
-        self.add().chmod(0o666)
-        with self.assertRaises(BlockedError):
-            self.plan()
+    def test_world_writable_files_are_refused(self):
+        source = self.add()
+        dest = self.mirror(source)
+        for path in (source, dest):
+            path.chmod(0o666)
+            with self.subTest(path=path), self.assertRaises(BlockedError):
+                self.plan()
+            path.chmod(0o600)
 
     def test_same_home_is_refused(self):
         self.add()
@@ -87,14 +87,22 @@ class Planning(Lab):
         self.assertEqual(shlex.split(command)[:2], ["cd", str(self.workspace)])
         self.assertIn(f"codex resume {SESSION_A}", command)
 
-    def test_archived_session_warns(self):
-        path = self.add()
-        archive = self.home1 / "archived_sessions"
-        archive.mkdir()
-        path.rename(archive / path.name)
-        self.assertIn("codex unarchive", self.plan()["warnings"][0])
-        result = self.apply()
-        self.assertEqual(Path(result["created_files"][0]).parent.name, "archived_sessions")
+    def test_shared_codex_database_is_unsupported(self):
+        self.add()
+        for home in (self.home1, self.home2):
+            (home / "config.toml").write_text('model = "x"\nsqlite_home = "../shared"\n[a]\n')
+        self.assertIn("share one Codex database", "; ".join(self.plan()["reasons"]))
+
+    def test_unfinished_turn_and_damaged_records_warn(self):
+        path = self.add(turn_end=None)
+        with path.open("ab") as handle:
+            handle.write(b'{"cut')
+        plan = self.plan()
+        self.assertEqual(plan["status"], "READY")
+        self.assertIn("interrupted", plan["warnings"][0])
+        self.assertIn("1 unreadable", plan["warnings"][1])
+        self.apply()
+        self.assertEqual(self.files(self.home2)[0].read_bytes(), path.read_bytes())
 
     def test_workspace_report(self):
         def git(*args):
@@ -117,89 +125,92 @@ class Planning(Lab):
 
 class Applying(Lab):
     def test_copy_preserves_bytes_mtime_and_source(self):
-        for kwargs in ({"account_scoped": True}, {"compacted": True}):
+        for kwargs in ({"account_scoped": True}, {"compacted": True}, {"compacted_legacy": True}):
             with self.subTest(**kwargs):
                 source = self.add(**kwargs)
                 os.utime(source, (1_700_000_000, 1_700_000_000))
-                before = source.read_bytes()
+                before = self.snapshot(self.home1)
                 result = self.apply()
                 dest = Path(result["created_files"][0])
                 self.assertEqual(result["status"], "INTEGRITY_VERIFIED")
-                self.assertEqual((source.read_bytes(), dest.read_bytes()), (before, before))
+                self.assertEqual(dest.read_bytes(), source.read_bytes())
+                after = self.snapshot(self.home1)
+                after.pop("thread-writer-locks/.coordination.lock")
+                before.pop("thread-writer-locks/.coordination.lock", None)
+                self.assertEqual(before, after)
                 self.assertEqual(dest.stat().st_mtime, 1_700_000_000)
                 self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(dest.stat().st_nlink, 1)
                 self.assertEqual(self.files(self.home2), [dest])
                 dest.unlink()
 
-    def test_sync_states(self):
-        source = self.add(compacted=True)
-        dest = self.mirror(source)
-        self.assertEqual(self.plan()["status"], "ALREADY_SYNCED")
-        self.append(source, "ahead")
-        self.assertEqual(self.plan()["status"], "FAST_FORWARD")
-        self.assertEqual(self.plan("codex2", "codex1")["status"], "DESTINATION_NEWER")
-        with self.assertRaises(BlockedError):
-            self.apply("codex2", "codex1")
-        older = dest.read_bytes()
-        result = self.apply()
-        self.assertEqual(result["mode"], "fast_forward")
-        self.assertEqual(dest.read_bytes(), source.read_bytes())
-        self.assertEqual(Path(result["backup_references"][0]["backup"]).read_bytes(), older)
-        self.append(source, "left")
-        self.append(dest, "right")
-        self.assertEqual(self.plan()["status"], "CONFLICT")
-        with self.assertRaises(BlockedError):
-            self.apply()
-
-    def test_changes_before_commit_abort(self):
+    def test_changes_during_copy_abort(self):
         source = self.add()
-        dest = self.home2 / source.relative_to(self.home1)
-        with self.during_copy(lambda: self.append(source, "race")), self.assertRaises(IntegrityError):
-            self.apply()
-        self.assertEqual(self.files(self.home2), [])
-
-        with self.during_copy(lambda: self.mirror(source)), self.assertRaises(BlockedError):
-            self.apply()
-        self.assertEqual(self.files(self.home2), [dest])
-
+        dest = self.mirror(source)
         self.append(source, "ahead")
-        with self.during_copy(lambda: self.append(dest, "race")), self.assertRaises(IntegrityError):
+        with (
+            self.during_publish(lambda: self.append(dest, "race")),
+            self.assertRaisesRegex(IntegrityError, "changed during migration"),
+        ):
             self.apply()
         self.assertIn(b"race", dest.read_bytes())
-        for manifest in self.manifests():
-            self.assertEqual(manifest["status"], "FAILED")
-            self.assertEqual(manifest["created_files"] + manifest["updated_files"], [])
+        manifest = self.manifests()[0]
+        self.assertEqual(manifest["status"], "FAILED")
+        self.assertEqual(manifest["created_files"] + manifest["updated_files"], [])
 
-    def test_writer_lock_before_commit_aborts(self):
+    def test_source_that_changes_after_planning_aborts(self):
+        source = self.add()
+        original = migration._transfer
+
+        def transfer(*args):
+            self.append(source, "race")
+            original(*args)
+
+        with mock.patch.object(migration, "_transfer", transfer):
+            with self.assertRaisesRegex(IntegrityError, "SHA256 mismatch"):
+                self.apply()
+        self.assertEqual(self.files(self.home2), [])
+
+    def test_damaged_write_is_detected_before_publishing(self):
         self.add()
-        with self.lock_during_copy(self.home2):
-            with self.assertRaisesRegex(BlockedError, "writer lock"):
+        original = storage._write_plain
+
+        def damaged(source, staging, expected):
+            original(source, staging, expected)
+            staging.write_bytes(b"damaged")
+
+        with mock.patch.object(storage, "_write_plain", damaged):
+            with self.assertRaisesRegex(IntegrityError, "SHA256 mismatch"):
                 self.apply()
         self.assertEqual(self.files(self.home2), [])
 
     def test_publish_never_overwrites(self):
         source = self.add()
         dest = self.home2 / source.relative_to(self.home1)
-
-        def late_winner(staging, destination):
-            destination.write_bytes(b"winner")
-            storage.publish_new(staging, destination)
-
-        with mock.patch.object(migration, "publish_new", late_winner):
-            with self.assertRaises(BlockedError):
-                self.apply()
+        with (
+            self.during_publish(lambda: dest.write_bytes(b"winner")),
+            self.assertRaisesRegex(BlockedError, "already exists"),
+        ):
+            self.apply()
         self.assertEqual(dest.read_bytes(), b"winner")
         self.assertEqual(self.manifests()[0]["created_files"], [])
         self.assertEqual(self.files(self.home2), [dest])
 
     def test_disk_failure_leaves_destination_clean(self):
-        self.add()
-        with mock.patch.object(storage.shutil, "copyfileobj", side_effect=OSError(28, "full")):
+        source = self.add()
+        with mock.patch.object(storage.os, "fsync", side_effect=OSError(28, "full")):
             with self.assertRaises(OSError):
                 self.apply()
         self.assertEqual(self.files(self.home2), [])
-        self.assertEqual(self.manifests()[0]["error"], "OSError")
+        dest = self.mirror(source)
+        before = dest.read_bytes()
+        self.append(source, "ahead")
+        with mock.patch.object(storage, "_write_plain", side_effect=OSError(28, "full")):
+            with self.assertRaises(OSError):
+                self.apply()
+        self.assertEqual(dest.read_bytes(), before)
+        self.assertEqual(self.files(self.home2), [dest])
+        self.assertEqual(self.manifests()[-1]["error"], "OSError")
 
     def test_stale_staging_file_is_replaced(self):
         source = self.add()
@@ -207,6 +218,24 @@ class Applying(Lab):
         dest.with_name(f".{dest.name}.codex-migrate").write_bytes(b"crashed")
         self.apply()
         self.assertEqual(self.files(self.home2), [dest])
+
+    def test_locked_database_fails_without_losing_history(self):
+        source = self.add()
+        dest = self.mirror(source)
+        self.codex_databases(self.home2)
+        self.settings(dest)
+        self.append(source, "ahead")
+        self.project(self.home2, SESSION_A, dest.stat().st_size)
+        before = dest.read_bytes()
+        holder = codex_state.sqlite3.connect(self.home2 / codex_state.HISTORY_DB)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with mock.patch.object(codex_state, "BUSY_TIMEOUT_SECONDS", 0.1):
+            with self.assertRaisesRegex(MigrateError, "locked"):
+                self.apply()
+        self.assertEqual(dest.read_bytes(), before)
+        holder.rollback()
+        self.assertEqual(self.apply()["status"], "INTEGRITY_VERIFIED")
 
     def test_manifest_and_log_hold_no_conversation(self):
         self.add(title="private words")
@@ -216,3 +245,39 @@ class Applying(Lab):
         self.assertNotIn("private words", text)
         for path in state.rglob("*"):
             self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+
+
+class CrashRecovery(Lab):
+    def test_kill_at_every_step_then_retry(self):
+        steps = [
+            (migration, "save_manifest", occurrence) for occurrence in (1, 2, 3)
+        ] + [
+            (migration, "copy_private", 1),
+            (migration, "staged_rollout", 1),
+            (migration, "drop_stale_history", 1),
+            (migration, "drop_stale_history", 2),
+            (migration.os, "replace", 1),
+            (migration, "_verify_files", 1),
+        ]
+        for module, name, occurrence in steps:
+            with self.subTest(name=name, occurrence=occurrence):
+                source = self.add()
+                dest = self.mirror(source)
+                self.settings(dest)
+                older = dest.read_bytes()
+                self.append(source, "ahead")
+                self.kill_at(module, name, self.apply, occurrence)
+                self.assertIn(dest.read_bytes(), (older, source.read_bytes()))
+                self.assertIn(self.apply()["status"], ("INTEGRITY_VERIFIED", "ALREADY_SYNCED"))
+                self.assertEqual(dest.read_bytes(), source.read_bytes())
+                self.assertEqual(self.files(self.home2), [dest])
+
+    def test_kill_between_publish_and_archive_removal(self):
+        source = self.add()
+        packed = compress(self.mirror(source))
+        self.append(source, "ahead")
+        self.kill_at(Path, "unlink", self.apply, when=lambda path, **_: path == packed)
+        self.assertEqual(len(self.files(self.home2)), 2)
+        self.assertEqual(self.apply()["status"], "ALREADY_SYNCED")
+        plain = packed.with_suffix("")
+        self.assertEqual(plain.read_bytes(), source.read_bytes())
