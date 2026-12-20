@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from fixtures.build import (  # noqa: E402
+    SESSION_A,
+    SESSION_B,
+    SESSION_CYCLE,
+    SESSION_PARENT,
+    make_home,
+    write_profiles,
+    write_rollout,
+)
+from codex_migrate.cli import main  # noqa: E402
+from codex_migrate.compatibility import is_supported, parse_version  # noqa: E402
+from codex_migrate.dependency import build_graph  # noqa: E402
+from codex_migrate.discovery import list_sessions, load_session  # noqa: E402
+from codex_migrate.errors import BlockedError, IntegrityError, UnsupportedError  # noqa: E402
+from codex_migrate.integrity import sha256_file, validate_jsonl  # noqa: E402
+from codex_migrate.locking import MigrationLock  # noqa: E402
+from codex_migrate.migration import apply_migration, plan_migration, verify_destination  # noqa: E402
+from codex_migrate.paths import runtime_paths  # noqa: E402
+from codex_migrate.profiles import get_profile  # noqa: E402
+from codex_migrate.rollback import apply_rollback, plan_rollback  # noqa: E402
+from codex_migrate.security import assert_no_traversal, require_uuid  # noqa: E402
+
+
+class Lab(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        (self.workspace / "README").write_text("lab\n", encoding="utf-8")
+        self.home1 = make_home(self.root, "codex1")
+        self.home2 = make_home(self.root, "codex2")
+        self.config = write_profiles(
+            self.root, {"codex1": self.home1, "codex2": self.home2}
+        )
+        os.environ["CODEX_MIGRATE_STATE"] = str(self.state)
+        os.environ["CODEX_MIGRATE_CONFIG"] = str(self.config)
+        os.environ["CODEX_MIGRATE_HOME_ROOT"] = str(self.root)
+        os.environ["CODEX_MIGRATE_SKIP_PROCESS_CHECK"] = "1"
+        self.paths = runtime_paths()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+        for key in (
+            "CODEX_MIGRATE_STATE",
+            "CODEX_MIGRATE_CONFIG",
+            "CODEX_MIGRATE_HOME_ROOT",
+            "CODEX_MIGRATE_SKIP_PROCESS_CHECK",
+        ):
+            os.environ.pop(key, None)
+
+    def add_single(self, uuid: str = SESSION_A, **kwargs) -> Path:
+        return write_rollout(self.home1, uuid, cwd=str(self.workspace), **kwargs)
+
+
+class TestBasics(Lab):
+    def test_version_and_uuid(self) -> None:
+        self.assertEqual(parse_version("codex-cli 0.179.0"), "0.179.0")
+        self.assertTrue(is_supported("0.179.0"))
+        self.assertFalse(is_supported("0.178.0"))
+        self.assertEqual(require_uuid(SESSION_A), SESSION_A)
+
+    def test_list_and_inspect_single(self) -> None:
+        self.add_single(title="keep context")
+        profile = get_profile(self.paths, "codex1", home_root=self.root)
+        sessions = list_sessions(profile)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].compatibility, "SUPPORTED")
+        loaded = load_session(profile, SESSION_A)
+        self.assertEqual(loaded.title, "keep context")
+        self.assertEqual(loaded.history_base, "absent")
+
+    def test_cwd_filter(self) -> None:
+        self.add_single()
+        profile = get_profile(self.paths, "codex1", home_root=self.root)
+        self.assertEqual(list_sessions(profile, cwd="/no/such"), [])
+        self.assertEqual(len(list_sessions(profile, cwd=str(self.workspace))), 1)
+
+
+class TestMigration(Lab):
+    def test_single_rollout_preserves_hash_and_source(self) -> None:
+        source = self.add_single()
+        before = source.read_bytes()
+        digest = sha256_file(source)
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "READY")
+        result = apply_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        dest = Path(result["created_files"][0])
+        self.assertEqual(sha256_file(dest), digest)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(result["status"], "INTEGRITY_VERIFIED")
+        verified = verify_destination(self.paths, "codex2", SESSION_A, home_root=self.root)
+        self.assertEqual(verified["sha256"], digest)
+        meta = validate_jsonl(dest)["session_meta"]
+        self.assertTrue(meta["has_creator_user_id"])
+        self.assertFalse(meta["account_scoped"])
+
+    def test_no_overwrite_and_uuid_conflict(self) -> None:
+        self.add_single()
+        write_rollout(self.home2, SESSION_A, cwd=str(self.workspace), title="already there")
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "BLOCKED")
+        with self.assertRaises(BlockedError):
+            apply_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+
+    def test_compacted_unsupported(self) -> None:
+        self.add_single(compacted=True)
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        with self.assertRaises(UnsupportedError):
+            apply_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+
+    def test_multiple_rollouts_unsupported(self) -> None:
+        self.add_single()
+        write_rollout(
+            self.home1,
+            SESSION_A,
+            cwd=str(self.workspace),
+            stamp="2026-12-20T08-00-00",
+        )
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+
+    def test_history_base_and_missing_dependency(self) -> None:
+        path = self.add_single(history_base=SESSION_PARENT)
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        self.assertTrue(any("missing dependency" in item or "history_base" in item for item in plan["reasons"]))
+        graph = build_graph([path], {SESSION_A})
+        self.assertIn(SESSION_PARENT, graph["missing"])
+
+    def test_forked_unsupported(self) -> None:
+        self.add_single(forked_from_id=SESSION_PARENT)
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+
+    def test_circular_dependency(self) -> None:
+        path = self.add_single(history_base=SESSION_A)
+        graph = build_graph([path], {SESSION_A})
+        self.assertTrue(graph["circular"])
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        self.assertTrue(any("circular" in item for item in plan["reasons"]))
+
+    def test_writer_lock_blocks(self) -> None:
+        self.add_single()
+        lock_dir = self.home1 / "thread-writer-locks"
+        lock_dir.mkdir()
+        (lock_dir / f"{SESSION_A}.lock").write_text("held\n", encoding="utf-8")
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "BLOCKED")
+
+    def test_corrupted_jsonl(self) -> None:
+        path = self.add_single(corrupt=True)
+        with self.assertRaises(IntegrityError):
+            validate_jsonl(path)
+
+    def test_interrupted_migration_and_rollback(self) -> None:
+        source = self.add_single()
+        before = sha256_file(source)
+        with self.assertRaises(IntegrityError):
+            apply_migration(
+                self.paths,
+                "codex1",
+                "codex2",
+                SESSION_A,
+                home_root=self.root,
+                check_processes=False,
+                fault="interrupt",
+            )
+        self.assertEqual(sha256_file(source), before)
+        self.assertFalse(any(self.home2.rglob("*.jsonl")))
+
+    def test_source_change_fault(self) -> None:
+        source = self.add_single()
+        before = source.read_bytes()
+        with self.assertRaises(IntegrityError):
+            apply_migration(
+                self.paths,
+                "codex1",
+                "codex2",
+                SESSION_A,
+                home_root=self.root,
+                check_processes=False,
+                fault="source_changed",
+            )
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_rollback_and_changed_destination(self) -> None:
+        self.add_single()
+        result = apply_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        dry = plan_rollback(self.paths, result["migration_id"], check_processes=False)
+        self.assertEqual(dry["status"], "READY")
+        dest = Path(result["created_files"][0])
+        dest.write_text(dest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        blocked = plan_rollback(self.paths, result["migration_id"], check_processes=False)
+        self.assertEqual(blocked["status"], "BLOCKED")
+        # Restore exact bytes then roll back a second migration.
+        self.add_single(SESSION_B, title="second")
+        second = apply_migration(
+            self.paths, "codex1", "codex2", SESSION_B, home_root=self.root, check_processes=False
+        )
+        rolled = apply_rollback(self.paths, second["migration_id"], check_processes=False)
+        self.assertEqual(rolled["status"], "ROLLED_BACK")
+        self.assertFalse(Path(second["created_files"][0]).exists())
+        self.assertTrue((self.home1 / "sessions").exists())
+
+    def test_account_metadata_unchanged(self) -> None:
+        source = self.add_single(account_scoped=True, creator_user_id="user-original")
+        apply_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        dest = next(self.home2.rglob("*.jsonl"))
+        self.assertEqual(source.read_bytes(), dest.read_bytes())
+        payload = json.loads(dest.read_text(encoding="utf-8").splitlines()[0])["payload"]
+        self.assertEqual(payload["creator_user_id"], "user-original")
+        self.assertTrue(payload["account_scoped"])
+
+    def test_workspace_warning(self) -> None:
+        self.add_single()
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertTrue(plan["workspace"]["exists"])
+
+    def test_symlink_and_traversal(self) -> None:
+        target = self.add_single()
+        link = self.home1 / "sessions" / "2026" / "12" / "20" / "rollout-link.jsonl"
+        link.symlink_to(target)
+        with self.assertRaises(BlockedError):
+            assert_no_traversal(self.home1 / "sessions" / ".." / ".." / "etc" / "passwd", self.home1)
+
+    def test_world_writable_rejected(self) -> None:
+        path = self.add_single()
+        os.chmod(path, 0o666)
+        with self.assertRaises(BlockedError):
+            plan_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+
+    def test_concurrent_lock(self) -> None:
+        with MigrationLock(self.paths):
+            with self.assertRaises(BlockedError):
+                with MigrationLock(self.paths):
+                    pass
+
+    def test_cli_dry_run_and_history(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        self.add_single()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["codex1", "codex2", SESSION_A, "--dry-run", "--json"])
+        self.assertEqual(code, 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--version"])
+        self.assertEqual(code, 0)
+        self.assertIn("0.1.0", buf.getvalue())
+
+    def test_uncommitted_workspace_warning(self) -> None:
+        subprocess_mod = __import__("subprocess")
+        subprocess_mod.run(["git", "init"], cwd=self.workspace, check=True, capture_output=True)
+        subprocess_mod.run(["git", "config", "user.email", "lab@example.invalid"], cwd=self.workspace, check=True)
+        subprocess_mod.run(["git", "config", "user.name", "lab"], cwd=self.workspace, check=True)
+        subprocess_mod.run(["git", "add", "README"], cwd=self.workspace, check=True, capture_output=True)
+        subprocess_mod.run(["git", "commit", "-m", "init"], cwd=self.workspace, check=True, capture_output=True)
+        (self.workspace / "dirty.txt").write_text("change\n", encoding="utf-8")
+        self.add_single()
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertTrue(plan["workspace"]["dirty"])
+        self.assertTrue(any("uncommitted" in item for item in plan["workspace"]["warnings"]))
+
+
+class TestUnsupportedVersion(Lab):
+    def test_apply_rejects_unknown_version(self) -> None:
+        from unittest import mock
+
+        self.add_single()
+        fake = mock.Mock(raw="codex-cli 9.9.9", version="9.9.9", binary="codex")
+        with mock.patch("codex_migrate.migration.detect_codex_version", return_value=fake):
+            with self.assertRaises(UnsupportedError):
+                apply_migration(
+                    self.paths,
+                    "codex1",
+                    "codex2",
+                    SESSION_A,
+                    home_root=self.root,
+                    check_processes=False,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

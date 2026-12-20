@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "codex1": {"codex_home": "/root/.codex1"},
+    "codex2": {"codex_home": "/root/.codex2"},
+    "codex3": {"codex_home": "/root/.codex3"},
+    "codex4": {"codex_home": "/root/.codex4"}
+  },
+  "discover_homes": true,
+  "alias_file": "/root/.bash_aliases"
+}
