@@ -22,6 +22,7 @@ Working directory: `/opt/codex-migrate`
 | Circular dependency detected | Pass |
 | Active writer lock blocked | Pass |
 | Destination Codex process blocked | Pass |
+| Default home process without `CODEX_HOME` detected | Pass |
 | UUID conflict blocked | Pass |
 | Corrupted JSONL rejected | Pass |
 | Source-change fault leaves source intact | Pass |
