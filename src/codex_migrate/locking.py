@@ -1,13 +1,19 @@
-"""Migration lock and Codex process detection. Never kills processes."""
-
 from __future__ import annotations
 
 import fcntl
 import os
+import re
 from pathlib import Path
 
 from .errors import BlockedError
 from .paths import RuntimePaths, ensure_runtime_dirs
+
+PROC = Path("/proc")
+TOOL_NAME = "codex-migrate"
+MODE_HOST = "code-mode-host"
+INTERPRETER_RE = re.compile(r"python[\d.]*|node|(?:ba|da)?sh")
+OPTION_RE = re.compile(r"-|[\w.]+=")
+PROBE_FLAGS = {"--version", "-V", "--help", "-h"}
 
 
 class MigrationLock:
@@ -15,301 +21,204 @@ class MigrationLock:
         self.paths = paths
         self._handle = None
 
-    def __enter__(self) -> "MigrationLock":
+    def __enter__(self) -> MigrationLock:
         ensure_runtime_dirs(self.paths)
         lock_path = self.paths.lock_dir / "migration.lock"
-        self._handle = lock_path.open("a+", encoding="utf-8")
-        os.chmod(lock_path, 0o600)
+        handle = lock_path.open("a+", encoding="utf-8")
         try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            self._handle.close()
-            self._handle = None
-            raise BlockedError("another codex-migrate operation holds the migration lock") from exc
-        self._handle.seek(0)
-        self._handle.truncate()
-        self._handle.write(str(os.getpid()))
-        self._handle.flush()
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handle.truncate(0)
+            handle.write(str(os.getpid()))
+            handle.flush()
+        except BaseException as exc:
+            handle.close()
+            if isinstance(exc, BlockingIOError):
+                raise BlockedError(
+                    "another codex-migrate operation holds the migration lock"
+                ) from exc
+            raise
+        self._handle = handle
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self._handle is None:
-            return
-        try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            self._handle.close()
-            self._handle = None
+    def __exit__(self, *_: object) -> None:
+        self._handle.close()
 
 
-def _environ_value(pid: str, key: str) -> str | None:
-    path = Path("/proc") / pid / "environ"
+def _environ(pid: str) -> dict[str, str]:
     try:
-        raw = path.read_bytes()
+        raw = (PROC / pid / "environ").read_bytes()
     except OSError:
-        return None
-    prefix = key.encode("utf-8") + b"="
-    for item in raw.split(b"\0"):
-        if item.startswith(prefix):
-            return item[len(prefix) :].decode("utf-8", "replace")
-    return None
+        return {}
+    pairs = (item.partition("=") for item in os.fsdecode(raw).split("\0"))
+    return {key: value for key, _, value in pairs}
 
 
-def _cmdline(pid: str) -> str:
+def _argv(pid: str) -> list[str]:
     try:
-        raw = (Path("/proc") / pid / "cmdline").read_bytes()
+        raw = (PROC / pid / "cmdline").read_bytes()
     except OSError:
-        return ""
-    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        return []
+    return os.fsdecode(raw).rstrip("\0").split("\0") if raw else []
 
 
 def _comm(pid: str) -> str:
     try:
-        return (Path("/proc") / pid / "comm").read_text(encoding="utf-8").strip()
+        return os.fsdecode((PROC / pid / "comm").read_bytes()).strip()
     except OSError:
         return ""
 
 
-def _script_name(cmdline: str) -> str:
-    parts = cmdline.split()
-    if not parts:
-        return ""
-    first = Path(parts[0]).name
-    if first in {"python", "python3"} or first.startswith("python3."):
-        if len(parts) > 1 and not parts[1].startswith("-"):
-            return Path(parts[1]).name
-    return first
+def _command(argv: list[str]) -> list[str]:
+    if len(argv) > 1 and not argv[1].startswith("-") and INTERPRETER_RE.fullmatch(Path(argv[0]).name):
+        return argv[1:]
+    return argv
 
 
-def _is_migrate_tool(cmdline: str, comm: str = "") -> bool:
-    names = {comm, _script_name(cmdline), Path(cmdline.split(" ", 1)[0]).name if cmdline else ""}
-    return any(name == "codex-migrate" or name.startswith("codex-migrate") for name in names)
-
-
-def _looks_like_codex(cmdline: str, comm: str = "") -> bool:
-    """Match a Codex executable. A profile argument named codex is not enough."""
-    if _is_migrate_tool(cmdline, comm):
+def looks_like_codex(argv: list[str], comm: str = "") -> bool:
+    if not argv:
         return False
-    if comm == "codex" or (comm.startswith("codex-") and comm != "codex-migrate"):
-        return True
-    name = _script_name(cmdline)
-    if name == "codex" or name.startswith("codex-"):
-        return True
-    first = cmdline.split(" ", 1)[0] if cmdline else ""
-    if first.endswith("/codex") or first.endswith("/bin/codex"):
-        return True
-    return False
+    names = {comm, Path(_command(argv)[0]).name}
+    if any(name.startswith(TOOL_NAME) for name in names):
+        return False
+    return any(name == "codex" or name.startswith("codex-") for name in names)
 
 
-def _process_codex_home(pid: str) -> str | None:
-    explicit = _environ_value(pid, "CODEX_HOME")
-    if explicit:
-        return explicit
-    home = _environ_value(pid, "HOME")
-    if home:
-        return str(Path(home) / ".codex")
-    return None
-
-
-def codex_processes_for_home(codex_home: str) -> list[dict]:
-    """Return Codex processes whose effective home matches. Does not signal them."""
-    found: list[dict] = []
-    home = str(Path(codex_home).resolve())
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return found
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        if entry.name == str(os.getpid()):
-            continue
-        cmdline = _cmdline(entry.name)
-        if not cmdline or not _looks_like_codex(cmdline, _comm(entry.name)):
-            continue
-        env_home = _process_codex_home(entry.name)
-        if env_home is None:
-            continue
-        try:
-            resolved = str(Path(env_home).expanduser().resolve())
-        except OSError:
-            resolved = env_home
-        if resolved == home:
-            found.append({"pid": int(entry.name), "cmdline": cmdline[:200]})
-    return found
-
-
-def _fd_flags(pid: str, fd_name: str) -> int | None:
-    try:
-        text = (Path("/proc") / pid / "fdinfo" / fd_name).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("flags:"):
-            try:
-                return int(line.split(":", 1)[1].strip(), 8)
-            except ValueError:
-                return None
-    return None
-
-
-def _open_paths(pid: str) -> list[tuple[str, int | None]] | None:
-    fd_dir = Path("/proc") / pid / "fd"
-    try:
-        entries = list(fd_dir.iterdir())
-    except OSError:
-        return None
-    opened: list[tuple[str, int | None]] = []
-    for entry in entries:
-        try:
-            target = os.readlink(entry)
-        except OSError:
-            return None
-        opened.append((target, _fd_flags(pid, entry.name)))
-    return opened
-
-
-def _writable(flags: int | None) -> bool:
-    if flags is None:
-        return True
-    return (flags & 0o3) in {0o1, 0o2}
-
-
-def classify_process(cmdline: str) -> str:
-    text = f" {cmdline} "
-    if " app-server daemon " in text or cmdline.rstrip().endswith("pid-update-loop"):
-        return "daemon-helper"
-    if " app-server" in text:
-        return "app-server"
-    if "codex-code-mode-host" in cmdline or " code-mode-host" in text:
+def classify_process(argv: list[str]) -> str:
+    program, *args = _command(argv)
+    if Path(program).name == f"codex-{MODE_HOST}" or args[:1] == [MODE_HOST]:
         return "helper"
-    if " --version " in text or cmdline.rstrip().endswith("--version"):
+    if args and args[0] in PROBE_FLAGS:
         return "probe"
-    if " --help " in text or cmdline.rstrip().endswith("--help"):
-        return "probe"
+    if "app-server" in args:
+        position = args.index("app-server")
+        if all(OPTION_RE.match(item) for item in args[:position]):
+            return "daemon-helper" if args[position + 1 : position + 2] == ["daemon"] else "app-server"
     return "tui"
 
 
-def thread_writer_held(home: Path, uuid: str) -> bool | None:
-    """Return True if the thread writer flock is held, False if free or absent.
+def _process_codex_home(pid: str) -> str | None:
+    env = _environ(pid)
+    if env.get("CODEX_HOME"):
+        return env["CODEX_HOME"]
+    return str(Path(env["HOME"]) / ".codex") if env.get("HOME") else None
 
-    None means the lock state could not be verified. The lock file is not
-    opened for writing and is never removed.
-    """
-    lock_path = home / "thread-writer-locks" / f"{uuid.lower()}.lock"
-    if not lock_path.exists():
-        return False
-    try:
-        stat = lock_path.stat()
-    except OSError:
-        return None
-    try:
-        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    inode = str(stat.st_ino)
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 6 or parts[1] != "FLOCK":
+
+def codex_processes_for_home(codex_home: str) -> list[dict]:
+    home = os.path.realpath(codex_home)
+    found = []
+    for entry in PROC.iterdir():
+        pid = entry.name
+        if not pid.isdigit() or pid == str(os.getpid()):
             continue
-        dev_inode = parts[5]
-        if dev_inode.endswith(f":{inode}"):
-            return True
-    return False
+        argv = _argv(pid)
+        if not looks_like_codex(argv, _comm(pid)):
+            continue
+        process_home = _process_codex_home(pid)
+        if process_home and os.path.realpath(os.path.expanduser(process_home)) == home:
+            found.append({"pid": int(pid), "kind": classify_process(argv)})
+    return found
+
+
+def _descriptor_writable(pid: str, descriptor: str) -> bool:
+    text = (PROC / pid / "fdinfo" / descriptor).read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if line.startswith("flags:"):
+            return int(line.split()[1], 8) & os.O_ACCMODE != os.O_RDONLY
+    return True
+
+
+def _rollout_writes(pid: int) -> list[str] | None:
+    writes = []
+    try:
+        descriptors = list((PROC / str(pid) / "fd").iterdir())
+    except (FileNotFoundError, ProcessLookupError):
+        return writes
+    except OSError:
+        return None
+    for entry in descriptors:
+        try:
+            target = os.readlink(entry)
+            if (
+                target.endswith(".jsonl")
+                and ("/sessions/" in target or "/archived_sessions/" in target)
+                and _descriptor_writable(str(pid), entry.name)
+            ):
+                writes.append(target)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+    return writes
+
+
+def _held_flock_inodes() -> set[str] | None:
+    try:
+        lines = (PROC / "locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    rows = (line.split() for line in lines)
+    return {row[5].rsplit(":", 1)[-1] for row in rows if len(row) > 5 and row[1] == "FLOCK"}
+
+
+def _any_lock_held(lock_files: list[Path]) -> bool | None:
+    inodes = set()
+    for path in lock_files:
+        try:
+            inodes.add(str(path.stat().st_ino))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    if not inodes:
+        return False
+    held = _held_flock_inodes()
+    return None if held is None else not inodes.isdisjoint(held)
+
+
+def writer_lock_present(home: Path, uuid: str) -> bool:
+    return _any_lock_held([home / "thread-writer-locks" / f"{uuid}.lock"]) is not False
 
 
 def home_writer_locks_held(home: Path) -> bool | None:
-    lock_dir = home / "thread-writer-locks"
-    if not lock_dir.is_dir():
-        return False
     try:
-        entries = list(lock_dir.iterdir())
+        entries = list((home / "thread-writer-locks").iterdir())
+    except FileNotFoundError:
+        return False
     except OSError:
         return None
-    for entry in entries:
-        if entry.name == ".coordination.lock" or not entry.name.endswith(".lock"):
-            continue
-        thread_id = entry.name[: -len(".lock")]
-        held = thread_writer_held(home, thread_id)
-        if held is None:
-            return None
-        if held:
-            return True
-    return False
-
-
-def inspect_home_processes(codex_home: str) -> dict:
-    """Classify Codex processes for one home and whether they conflict with a file copy."""
-    processes = []
-    unverifiable = False
-    home = Path(codex_home).resolve()
-    for item in codex_processes_for_home(str(home)):
-        pid = str(item["pid"])
-        kind = classify_process(item["cmdline"])
-        opened = _open_paths(pid)
-        rollout_writes: list[str] = []
-        if opened is None:
-            unverifiable = True
-        else:
-            for target, flags in opened:
-                if "/sessions/" in target or "/archived_sessions/" in target:
-                    if target.endswith(".jsonl") and _writable(flags):
-                        rollout_writes.append(target)
-        conflict = kind == "tui" or bool(rollout_writes) or opened is None
-        processes.append(
-            {
-                "pid": item["pid"],
-                "kind": kind,
-                "cmdline": item["cmdline"],
-                "rollout_writes": rollout_writes,
-                "conflict": conflict,
-            }
-        )
-    locks_held = home_writer_locks_held(home)
-    if locks_held is None:
-        unverifiable = True
-    return {
-        "processes": processes,
-        "writer_locks_held": locks_held,
-        "unverifiable": unverifiable,
-    }
+    return _any_lock_held(
+        [entry for entry in entries if entry.suffix == ".lock" and not entry.name.startswith(".")]
+    )
 
 
 def destination_conflict_reasons(codex_home: str) -> list[str]:
-    report = inspect_home_processes(codex_home)
-    reasons: list[str] = []
-    if report["unverifiable"]:
-        reasons.append("destination Codex process state could not be verified")
-    if report["writer_locks_held"]:
+    reasons = []
+    locks_held = home_writer_locks_held(Path(codex_home))
+    if locks_held is None:
+        reasons.append("destination writer lock state could not be verified")
+    elif locks_held:
         reasons.append("destination has an active session writer lock")
-    for item in report["processes"]:
-        if item["kind"] == "tui":
-            reasons.append(f"destination has an interactive Codex process: {item['pid']}")
-        if item["rollout_writes"]:
-            reasons.append(f"destination process {item['pid']} is writing a rollout")
+    for process in codex_processes_for_home(codex_home):
+        pid = process["pid"]
+        writes = _rollout_writes(pid)
+        if process["kind"] == "tui":
+            reasons.append(f"destination has an interactive Codex process: {pid}")
+        if writes is None:
+            reasons.append(f"destination Codex process {pid} could not be verified")
+        elif writes:
+            reasons.append(f"destination process {pid} is writing a rollout")
     return reasons
 
 
 def source_conflict_reasons(codex_home: str, rollout_paths: list[str]) -> list[str]:
-    report = inspect_home_processes(codex_home)
-    reasons: list[str] = []
-    if report["unverifiable"]:
-        reasons.append("source Codex process state could not be verified")
-    wanted = {str(Path(path).resolve()) for path in rollout_paths}
-    for item in report["processes"]:
-        for target in item["rollout_writes"]:
-            try:
-                resolved = str(Path(target).resolve())
-            except OSError:
-                resolved = target
-            if resolved in wanted:
-                reasons.append(f"source rollout is open for write by pid {item['pid']}")
+    reasons = []
+    wanted = {os.path.realpath(path) for path in rollout_paths}
+    for process in codex_processes_for_home(codex_home):
+        pid = process["pid"]
+        writes = _rollout_writes(pid)
+        if writes is None:
+            reasons.append(f"source Codex process {pid} could not be verified")
+        elif wanted.intersection(map(os.path.realpath, writes)):
+            reasons.append(f"source rollout is open for write by pid {pid}")
     return reasons
-
-
-def assert_destination_idle(codex_home: str) -> None:
-    reasons = destination_conflict_reasons(codex_home)
-    if reasons:
-        raise BlockedError(
-            "; ".join(reasons)
-            + ". This tool does not kill processes, restart daemons, or delete locks."
-        )

@@ -1,7 +1,4 @@
-"""Exit codes and tool errors."""
-
 from __future__ import annotations
-
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -9,17 +6,11 @@ EXIT_USAGE = 2
 EXIT_BLOCKED = 3
 EXIT_UNSUPPORTED = 4
 EXIT_INTEGRITY = 5
+EXIT_INTERRUPTED = 130
 
 
 class MigrateError(Exception):
-    """Base error with a stable exit code and a safe message."""
-
     exit_code = EXIT_ERROR
-
-    def __init__(self, message: str, exit_code: int | None = None) -> None:
-        super().__init__(message)
-        if exit_code is not None:
-            self.exit_code = exit_code
 
 
 class UsageError(MigrateError):

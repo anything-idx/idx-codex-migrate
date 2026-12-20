@@ -14,10 +14,11 @@ Sharing a workspace does not imply permission to share session data across user 
 
 ## Filesystem checks
 
-- Symlinks are rejected for rollout files and profile homes.
+- Symlinks are rejected for rollout files, profile homes, and any destination path component.
 - Paths must stay inside the profile home.
 - World-writable rollout files are rejected.
-- A new destination file is created with `O_EXCL`.
+- A new destination file is written to a private staging file and published with a hard link, which never overwrites.
+- Rollback targets must stay inside the recorded profile home, and backups inside the backup directory.
 - Fast-forward may replace an existing destination rollout only when that file is a byte prefix of the source, after a backup, and only if the destination hash is unchanged at commit.
 - Sensitive runtime directories are `0700`. Sensitive files are `0600`.
 
@@ -27,7 +28,7 @@ Logs record migration IDs, profile names, session UUIDs, and status. They do not
 
 ## Process safety
 
-The tool inspects `/proc`. It does not kill processes, delete writer locks, or restart app-server. A migration lock is not evidence that Codex has stopped writing.
+The tool inspects `/proc`. Processes are matched by executable and arguments. Prompt text is never used or printed. It does not kill processes, delete writer locks, or restart app-server. A migration lock is not evidence that Codex has stopped writing.
 
 ## Production verification boundary
 

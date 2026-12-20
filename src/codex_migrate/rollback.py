@@ -1,151 +1,149 @@
-"""Rollback files created or replaced by one migration."""
-
 from __future__ import annotations
 
 import os
-import shutil
 from pathlib import Path
 
-from .backup import write_json_atomic
-from .discovery import writer_lock_present
-from .errors import BlockedError, IntegrityError
-from .integrity import sha256_file
-from .locking import MigrationLock, assert_destination_idle
-from .migration import load_manifest, manifest_path
+from .discovery import find_rollouts
+from .errors import BlockedError
+from .integrity import assert_same_hash, sha256_file
+from .locking import MigrationLock, destination_conflict_reasons, writer_lock_present
+from .manifests import append_log, load_manifest, save_manifest
 from .paths import RuntimePaths
-from .security import assert_not_credential, assert_regular_file
+from .security import assert_no_traversal, assert_not_credential, require_uuid
+from .storage import fsync_directory, staged_copy
+
+FAST_FORWARD = "fast_forward"
+LIMITATIONS = [
+    "Copy rollback removes only files created by this migration.",
+    "Fast-forward rollback restores the destination bytes saved before the update.",
+    "SQLite and session_index changes created later by native Codex are not edited.",
+    "If Codex already rebuilt metadata after resume, report that leftover state.",
+]
 
 
-def _backup_for(manifest: dict, destination: Path) -> Path | None:
-    for item in manifest.get("backup_references") or []:
-        if item.get("source") == str(destination) and item.get("backup"):
-            return Path(item["backup"])
-    return None
+def _backup_for(paths: RuntimePaths, manifest: dict, destination: Path) -> tuple[Path | None, str]:
+    for item in manifest["backup_references"]:
+        if item["source"] != str(destination):
+            continue
+        backup = Path(item["backup"])
+        assert_no_traversal(backup, paths.backup_dir)
+        if not backup.is_file():
+            break
+        if sha256_file(backup) != manifest["previous_destination_sha256"]:
+            return None, "fast-forward backup hash mismatch"
+        return backup, ""
+    return None, "fast-forward backup is missing"
+
+
+def _plan_file(paths: RuntimePaths, manifest: dict, path: Path) -> tuple[dict, str | None]:
+    home = Path(manifest["destination_home"])
+    fast_forward = manifest.get("mode") == FAST_FORWARD
+    assert_not_credential(path)
+    assert_no_traversal(path, home)
+    record = {"path": str(path), "exists": os.path.lexists(path), "sha256": None, "action": "refuse"}
+    if not record["exists"]:
+        if find_rollouts(home, require_uuid(manifest["session_uuid"]))[0]:
+            return record, "destination rollout was moved, archived, or compressed after migration"
+        if fast_forward:
+            return record, "destination rollout is missing"
+        record["action"] = "already_absent"
+        return record, None
+    digest = record["sha256"] = sha256_file(path)
+    if fast_forward and digest == manifest["previous_destination_sha256"]:
+        record["action"] = "already_restored"
+        return record, None
+    if digest != manifest["rollouts"][0]["sha256"]:
+        return record, "destination rollout changed after migration; automatic rollback refused"
+    if not fast_forward:
+        record["action"] = "delete"
+        return record, None
+    backup, problem = _backup_for(paths, manifest, path)
+    if backup is None:
+        return record, problem
+    record.update(action="restore", backup=str(backup))
+    return record, None
+
+
+def _activity_reasons(manifest: dict, check_processes: bool) -> list[str]:
+    home = manifest["destination_home"]
+    reasons = []
+    if writer_lock_present(Path(home), require_uuid(manifest["session_uuid"])):
+        reasons.append("destination writer lock is present")
+    if check_processes:
+        reasons += destination_conflict_reasons(home)
+    return reasons
 
 
 def plan_rollback(
-    paths: RuntimePaths,
-    migration_id: str,
-    *,
-    check_processes: bool = True,
+    paths: RuntimePaths, migration_id: str, *, check_processes: bool = True
 ) -> dict:
     manifest = load_manifest(paths, migration_id)
-    reasons: list[str] = []
-    status = "READY"
-    if manifest.get("status") == "ROLLED_BACK":
-        status = "BLOCKED"
-        reasons.append("migration already rolled back")
     mode = manifest.get("mode") or "copy"
-    created = [Path(item) for item in manifest.get("created_files") or []]
-    updated = [Path(item) for item in manifest.get("updated_files") or []]
-    expected = None
-    rollouts = manifest.get("rollouts") or []
-    if rollouts:
-        expected = rollouts[0].get("sha256")
-    previous = manifest.get("previous_destination_sha256")
+    targets = manifest.get("updated_files" if mode == FAST_FORWARD else "created_files") or []
+    reasons = []
     files = []
-    targets = updated if mode == "fast_forward" else created
-    for path in targets:
-        assert_not_credential(path)
-        record = {"path": str(path), "exists": path.exists(), "sha256": None, "action": "none"}
-        if path.exists():
-            assert_regular_file(path)
-            digest = sha256_file(path)
-            record["sha256"] = digest
-            if expected and digest != expected:
-                status = "BLOCKED"
-                reasons.append(
-                    "destination rollout changed after migration; automatic rollback refused"
-                )
-                record["action"] = "refuse"
-            elif mode == "fast_forward":
-                backup = _backup_for(manifest, path)
-                if backup is None or not backup.is_file():
-                    status = "BLOCKED"
-                    reasons.append("fast-forward backup is missing")
-                    record["action"] = "refuse"
-                elif previous and sha256_file(backup) != previous:
-                    status = "BLOCKED"
-                    reasons.append("fast-forward backup hash mismatch")
-                    record["action"] = "refuse"
-                else:
-                    record["action"] = "restore"
-                    record["backup"] = str(backup)
-            else:
-                record["action"] = "delete"
-        else:
-            record["action"] = "already_absent"
-        files.append(record)
-    dest_home = manifest.get("destination_home")
-    session_uuid = manifest.get("session_uuid")
-    if dest_home and session_uuid and writer_lock_present(Path(dest_home), session_uuid):
-        status = "BLOCKED"
-        reasons.append("destination writer lock is present")
-    if check_processes and dest_home:
-        from .locking import destination_conflict_reasons
-
-        conflict = destination_conflict_reasons(dest_home)
-        if conflict:
-            status = "BLOCKED"
-            reasons.extend(conflict)
+    if manifest["status"] == "ROLLED_BACK":
+        reasons.append("migration already rolled back")
+    elif not targets:
+        reasons.append("migration changed no destination files")
+    else:
+        for target in targets:
+            record, problem = _plan_file(paths, manifest, Path(target))
+            files.append(record)
+            if problem:
+                reasons.append(problem)
+    reasons += _activity_reasons(manifest, check_processes)
     return {
-        "status": status,
+        "status": "BLOCKED" if reasons else "READY",
         "reasons": reasons,
         "migration_id": migration_id,
-        "manifest_status": manifest.get("status"),
+        "manifest_status": manifest["status"],
         "mode": mode,
         "files": files,
-        "limitations": [
-            "Copy rollback removes only files created by this migration.",
-            "Fast-forward rollback restores the destination bytes saved before the update.",
-            "SQLite and session_index changes created later by native Codex are not edited.",
-            "If Codex already rebuilt metadata after resume, report that leftover state.",
-        ],
+        "limitations": LIMITATIONS,
     }
 
 
+def _restore(path: Path, record: dict, manifest: dict, check_processes: bool) -> None:
+    with staged_copy(Path(record["backup"]), path) as staging:
+        assert_same_hash(staging, manifest["previous_destination_sha256"])
+        assert_same_hash(path, record["sha256"])
+        late = _activity_reasons(manifest, check_processes)
+        if late:
+            raise BlockedError("; ".join(late))
+        os.replace(staging, path)
+
+
 def apply_rollback(
-    paths: RuntimePaths,
-    migration_id: str,
-    *,
-    check_processes: bool = True,
+    paths: RuntimePaths, migration_id: str, *, check_processes: bool = True
 ) -> dict:
-    plan = plan_rollback(paths, migration_id, check_processes=check_processes)
-    if plan["status"] != "READY":
-        raise BlockedError("; ".join(plan["reasons"]) or "rollback blocked")
-    manifest = load_manifest(paths, migration_id)
     with MigrationLock(paths):
-        if check_processes and manifest.get("destination_home"):
-            assert_destination_idle(manifest["destination_home"])
-        for item in plan["files"]:
-            path = Path(item["path"])
-            if item["action"] == "delete":
-                current = sha256_file(path)
-                if item["sha256"] != current:
-                    raise IntegrityError("destination changed during rollback")
+        plan = plan_rollback(paths, migration_id, check_processes=check_processes)
+        if plan["status"] != "READY":
+            raise BlockedError("; ".join(plan["reasons"]))
+        manifest = load_manifest(paths, migration_id)
+        for record in plan["files"]:
+            path = Path(record["path"])
+            if record["action"] == "delete":
+                assert_same_hash(path, record["sha256"])
                 path.unlink()
-            elif item["action"] == "restore":
-                current = sha256_file(path)
-                if item["sha256"] != current:
-                    raise IntegrityError("destination changed during rollback")
-                backup = Path(item["backup"])
-                staging = path.with_name(path.name + ".rollback-staging")
-                shutil.copy2(backup, staging)
-                os.chmod(staging, 0o600)
-                os.replace(staging, path)
-                os.chmod(path, 0o600)
-                expected_previous = manifest.get("previous_destination_sha256")
-                if expected_previous and sha256_file(path) != expected_previous:
-                    raise IntegrityError("restored destination hash mismatch")
+            elif record["action"] == "restore":
+                _restore(path, record, manifest, check_processes)
+            else:
+                continue
+            fsync_directory(path.parent)
+        restored = plan["mode"] == FAST_FORWARD
         manifest["status"] = "ROLLED_BACK"
         manifest["verification_status"] = (
-            "ROLLBACK_RESTORED" if plan.get("mode") == "fast_forward" else "ROLLBACK_FILES_REMOVED"
+            "ROLLBACK_RESTORED" if restored else "ROLLBACK_FILES_REMOVED"
         )
-        write_json_atomic(manifest_path(paths, migration_id), manifest)
+        save_manifest(paths, manifest)
+        append_log(paths, f"migration {migration_id} rolled back")
     plan["status"] = "ROLLED_BACK"
     plan["note"] = (
         "Fast-forward rollback restored the previous destination rollout."
-        if plan.get("mode") == "fast_forward"
-        else "Created rollout files were removed. Native metadata created after resume, if any, was not modified."
+        if restored
+        else "Created rollout files were removed. "
+        "Native metadata created after resume, if any, was not modified."
     )
     return plan

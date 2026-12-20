@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Install codex-migrate. Do not run until the operator approves global installation.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -8,6 +7,7 @@ CONFIG_DIR="/etc/codex-migrate"
 STATE_DIR="/var/lib/codex-migrate"
 LOG_DIR="/var/log/codex-migrate"
 LOCK_DIR="/run/lock/codex-migrate"
+PYTHON="/usr/bin/python3"
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -16,10 +16,10 @@ need() {
   }
 }
 
-need python3
+need "$PYTHON"
 need codex
 
-python3 - <<'PY'
+"$PYTHON" - <<'PY'
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit("Python 3.10 or newer is required")
@@ -33,6 +33,11 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+if [[ "$ROOT" != "/opt/codex-migrate" ]]; then
+  echo "source is not /opt/codex-migrate; copy the tree there before installing" >&2
+  exit 1
+fi
+
 install -d -m 0700 "$CONFIG_DIR" "$STATE_DIR" "$STATE_DIR/backups" "$STATE_DIR/migrations" "$LOG_DIR" "$LOCK_DIR"
 
 if [[ ! -e "$CONFIG_DIR/profiles.json" ]]; then
@@ -40,12 +45,6 @@ if [[ ! -e "$CONFIG_DIR/profiles.json" ]]; then
   echo "wrote $CONFIG_DIR/profiles.json"
 else
   echo "kept existing $CONFIG_DIR/profiles.json"
-fi
-
-install -d -m 0755 /opt/codex-migrate
-if [[ "$ROOT" != "/opt/codex-migrate" ]]; then
-  echo "source is not /opt/codex-migrate; copy the tree there before installing" >&2
-  exit 1
 fi
 
 cat > "$PREFIX_BIN/codex-migrate" <<'EOF'

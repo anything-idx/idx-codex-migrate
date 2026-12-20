@@ -2,7 +2,7 @@
 
 `codex-migrate` copies one Codex session from one local profile to another on the same machine. It keeps the session UUID and the original rollout bytes so the destination profile can continue with native `codex resume`.
 
-Version: `0.3.0`.
+Version: `0.4.0`.
 
 This tool does not create a new session and paste the old prompt. It does not read `auth.json`, rewrite account metadata, or edit SQLite.
 
@@ -10,7 +10,7 @@ This tool does not create a new session and paste the old prompt. It does not re
 
 Supported for `--apply`:
 
-- One completed rollout file
+- One uncompressed rollout file whose last turn completed or was interrupted
 - No `history_base`
 - No fork parent
 - No active writer lock on source or destination
@@ -21,10 +21,12 @@ Supported for `--apply`:
 Marked `UNSUPPORTED` and refused:
 
 - Compacted rollouts whose newest compaction is not replayable
+- Compressed `.jsonl.zst` rollouts
 - Multiple rollouts
 - Forked sessions
 - Sessions with `history_base`
 - Missing or circular dependencies
+- Any Codex CLI version outside the compatibility matrix, including pre-releases
 
 An idle app-server daemon does not block a copy. An interactive Codex process, an active writer lock, or a process writing the rollout does block it.
 
@@ -61,11 +63,23 @@ A successful file copy is `FILES_COPIED` / `INTEGRITY_VERIFIED`. That is not pro
 /opt/codex-migrate/codex-migrate rollback MIGRATION_ID --apply
 ```
 
-Add `--json` for machine-readable output. Running the CLI with no arguments starts interactive mode. Interactive mode writes nothing unless the operator types `APPLY`.
+Output is JSON. `--json` is accepted anywhere. `list` reports unreadable sessions with `classification: unreadable`. Running the CLI with no arguments starts interactive mode. Interactive mode writes nothing unless the operator types `APPLY`.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success, including a dry-run that reports a refusal in `status` |
+| 1 | Unexpected error |
+| 2 | Usage or unknown profile, session, or command |
+| 3 | Blocked |
+| 4 | Unsupported |
+| 5 | Integrity failure or invalid ID |
+| 130 | Interrupted |
 
 ## Configuration
 
-Source-tree runs read `config/profiles.json` when present, otherwise `config/profiles.example.json`.
+When `/var/lib/codex-migrate` does not exist, source-tree runs read `config/profiles.json` when present, otherwise `config/profiles.example.json`.
 
 ```json
 {
@@ -85,6 +99,7 @@ Overrides used by tests and source runs:
 - `CODEX_MIGRATE_CONFIG`
 - `CODEX_MIGRATE_STATE`
 - `CODEX_MIGRATE_HOME_ROOT`
+- `CODEX_MIGRATE_SKIP_PROCESS_CHECK=1`, for tests only
 - `CODEX_MIGRATE_RUNTIME=1` after an approved install
 
 ## Migration workflow
@@ -112,7 +127,9 @@ Each apply writes a manifest under the runtime migration directory. A new copy i
 
 Copy rollback deletes only files created by that migration, and only when their SHA256 still matches the migrated bytes. Fast-forward rollback restores the previous destination bytes from backup, and only when the destination still matches the synced hash.
 
-If the destination session was resumed and the rollout changed, automatic rollback stops.
+If the destination session was resumed and the rollout changed, or the rollout was moved, archived, or compressed, automatic rollback stops.
+
+The manifest names the destination file before it is published. After an interrupted apply, find the migration ID with `history` and run `rollback`.
 
 Rollback does not edit SQLite or `session_index.jsonl`. If Codex already rebuilt metadata after resume, that leftover state is reported as outside automatic rollback.
 
@@ -122,19 +139,23 @@ Rollback does not edit SQLite or `session_index.jsonl`. If Codex already rebuilt
 |---|---|
 | `BLOCKED` and writer lock | A Codex process may still be writing the source session |
 | `BLOCKED` and destination process | Exit the destination TUI yourself; the tool will not kill processes or restart daemons |
-| `UNSUPPORTED` | Session is a non-replayable compaction, forked, multi-rollout, or has `history_base` |
+| `UNSUPPORTED` | Session is a non-replayable compaction, compressed, forked, multi-rollout, or has `history_base`, or the Codex CLI version is unsupported |
 | `ALREADY_SYNCED` | Source and destination rollouts are identical |
 | `FAST_FORWARD` | Destination is older and is a byte prefix of the source |
 | `DESTINATION_NEWER` | Destination has history the source does not; overwrite is refused |
 | `CONFLICT` | The two rollouts diverged; the tool will not merge them |
 | UUID conflict | Destination already has that session and the bytes cannot be fast-forwarded |
-| Codex version error | MVP apply allows only `0.179.0` |
+| `turn still in progress` | The last turn never finished. Resume it in the source profile and let it end |
+| Archived warning | Run the printed `codex unarchive` command before resume |
+| Codex version error | Apply allows only `0.179.0` |
 | Resume rejected for account | Stop. Do not rewrite creator IDs or copy credentials |
 
 ## Known limitations
 
 - Native resume was verified for one authorized compacted paginated session on Codex CLI `0.179.0`. Other session classes remain unverified.
-- SQLite is read-only and is not copied.
+- SQLite is not read and not copied.
+- The destination filesystem must support hard links.
+- Backups are never deleted automatically.
 - The destination picker may hide a migrated session because of account or provider filters. Direct UUID resume is the intended continuation path.
 - `cli_resume_account_check` is not changed by this tool. If that check is enabled and the destination account does not match the session creator, native resume can refuse the session.
 - Issue [openai/codex#69055](https://github.com/openai/codex/issues/69055) is why `history_base` sessions stay unsupported.

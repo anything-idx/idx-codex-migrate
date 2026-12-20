@@ -35,7 +35,7 @@ The install is safe to re-run. Existing configuration is kept.
 /opt/codex-migrate/codex-migrate --help
 ```
 
-The installed wrapper sets `CODEX_MIGRATE_RUNTIME=1`, so apply state goes to `/var/lib/codex-migrate`. A source run without that variable keeps mutable state under `/opt/codex-migrate/.runtime`. Tests use a temporary `CODEX_MIGRATE_STATE`.
+The installed wrapper sets `CODEX_MIGRATE_RUNTIME=1`, so apply state goes to `/var/lib/codex-migrate`. A source run without that variable also uses `/var/lib/codex-migrate` when that directory exists, otherwise `/opt/codex-migrate/.runtime`. Tests use a temporary `CODEX_MIGRATE_STATE`.
 
 ## Uninstall
 

@@ -1,5 +1,3 @@
-"""Synthetic Codex homes. No real credentials or conversations."""
-
 from __future__ import annotations
 
 import json
@@ -9,7 +7,6 @@ from pathlib import Path
 SESSION_A = "11111111-1111-4111-8111-111111111111"
 SESSION_B = "22222222-2222-4222-8222-222222222222"
 SESSION_PARENT = "33333333-3333-4333-8333-333333333333"
-SESSION_CYCLE = "44444444-4444-4444-8444-444444444444"
 
 
 def write_profiles(root: Path, names: dict[str, Path]) -> Path:
@@ -44,7 +41,8 @@ def write_rollout(
     compacted_legacy: bool = False,
     history_base: str | None = None,
     forked_from_id: str | None = None,
-    in_progress: bool = False,
+    turn_end: str | None = "task_complete",
+    extra: list[dict] | None = None,
     corrupt: bool = False,
     account_scoped: bool = False,
     creator_user_id: str = "user-synthetic-source",
@@ -106,12 +104,13 @@ def write_rollout(
                 "payload": payload,
             }
         )
-    if not in_progress:
+    records.extend(extra or [])
+    if turn_end:
         records.append(
             {
                 "timestamp": "2026-12-20T00:04:00.000Z",
                 "type": "event_msg",
-                "payload": {"type": "task_complete"},
+                "payload": {"type": turn_end},
             }
         )
     lines = [json.dumps(item, separators=(",", ":")) for item in records]

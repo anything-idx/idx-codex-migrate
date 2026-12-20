@@ -1,185 +1,162 @@
-"""Command line interface for codex-migrate."""
-
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from . import __version__
-from .compatibility import MATRIX, detect_codex_version
 from .discovery import list_sessions, load_session
-from .errors import EXIT_OK, MigrateError, UsageError
-from .migration import apply_migration, list_history, plan_migration, verify_destination
+from .errors import (
+    EXIT_BLOCKED,
+    EXIT_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_UNSUPPORTED,
+    MigrateError,
+    UsageError,
+)
+from .manifests import list_history
+from .migration import APPLY_STATUSES, apply_migration, plan_migration, verify_destination
 from .paths import runtime_paths
 from .profiles import doctor, get_profile, list_profiles
 from .rollback import apply_rollback, plan_rollback
-from .session import inspect_session
 from .workspace import inspect_workspace
 
-KNOWN = {
-    "doctor",
-    "profiles",
-    "list",
-    "inspect",
-    "verify",
-    "history",
-    "rollback",
-    "help",
-}
+MIGRATE = "migrate"
+COMMANDS_HELP = """commands:
+  doctor
+  profiles
+  list PROFILE [--all] [--cwd PATH]
+  inspect PROFILE SESSION_UUID
+  SOURCE DEST SESSION_UUID --dry-run|--apply
+  verify PROFILE SESSION_UUID
+  history
+  rollback MIGRATION_ID --dry-run|--apply
+
+Add --json anywhere for machine-readable output.
+Run without arguments for interactive mode."""
 
 
-def _print(payload, as_json: bool) -> None:
-    if as_json:
-        json.dump(payload, sys.stdout, indent=2, sort_keys=True)
-        sys.stdout.write("\n")
-        return
-    if isinstance(payload, str):
-        print(payload)
-        return
-    print(json.dumps(payload, indent=2, sort_keys=True))
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="codex-migrate",
-        description="Migrate a Codex session between local profiles without changing the source.",
-    )
-    parser.add_argument("--version", action="store_true")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("args", nargs=argparse.REMAINDER)
-    return parser
+def _print(payload: object) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
 
 
 def _home_root() -> Path | None:
-    import os
-
     raw = os.environ.get("CODEX_MIGRATE_HOME_ROOT")
     return Path(raw) if raw else None
 
 
 def _check_processes() -> bool:
-    import os
-
     return os.environ.get("CODEX_MIGRATE_SKIP_PROCESS_CHECK") != "1"
 
 
-def cmd_doctor(as_json: bool) -> int:
-    _print(doctor(runtime_paths()), as_json)
+def cmd_doctor(_: argparse.Namespace) -> int:
+    _print(doctor(runtime_paths(), home_root=_home_root()))
     return EXIT_OK
 
 
-def cmd_profiles(as_json: bool) -> int:
-    items = [item.to_dict() for item in list_profiles(runtime_paths(), home_root=_home_root())]
-    _print(items, as_json)
+def cmd_profiles(_: argparse.Namespace) -> int:
+    _print([item.to_dict() for item in list_profiles(runtime_paths(), home_root=_home_root())])
     return EXIT_OK
 
 
-def cmd_list(argv: list[str], as_json: bool) -> int:
-    parser = argparse.ArgumentParser(prog="codex-migrate list")
-    parser.add_argument("profile")
-    parser.add_argument("--all", action="store_true")
-    parser.add_argument("--cwd")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    as_json = as_json or args.json
+def cmd_list(args: argparse.Namespace) -> int:
     profile = get_profile(runtime_paths(), args.profile, home_root=_home_root())
-    sessions = [
-        item.to_dict()
-        for item in list_sessions(profile, cwd=args.cwd, include_archived=args.all)
-    ]
-    _print(sessions, as_json)
+    sessions = list_sessions(profile, cwd=args.cwd, include_archived=args.all)
+    _print([item.to_dict() for item in sessions])
     return EXIT_OK
 
 
-def cmd_inspect(argv: list[str], as_json: bool) -> int:
-    parser = argparse.ArgumentParser(prog="codex-migrate inspect")
-    parser.add_argument("profile")
-    parser.add_argument("session_uuid")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    as_json = as_json or args.json
+def cmd_inspect(args: argparse.Namespace) -> int:
     profile = get_profile(runtime_paths(), args.profile, home_root=_home_root())
     session = load_session(profile, args.session_uuid)
-    payload = session.to_dict()
-    payload["workspace"] = inspect_workspace(session)
-    _print(payload, as_json)
+    _print(session.to_dict() | {"workspace": inspect_workspace(session)})
     return EXIT_OK
 
 
-def cmd_migrate(argv: list[str], as_json: bool) -> int:
-    parser = argparse.ArgumentParser(prog="codex-migrate SOURCE DEST SESSION")
-    parser.add_argument("source")
-    parser.add_argument("dest")
-    parser.add_argument("session_uuid")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true")
-    mode.add_argument("--apply", action="store_true")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    as_json = as_json or args.json
-    paths = runtime_paths()
-    if args.dry_run:
-        plan = plan_migration(
-            paths,
+def cmd_migrate(args: argparse.Namespace) -> int:
+    action = apply_migration if args.apply else plan_migration
+    _print(
+        action(
+            runtime_paths(),
             args.source,
             args.dest,
             args.session_uuid,
             home_root=_home_root(),
             check_processes=_check_processes(),
         )
-        _print(plan, as_json)
-        return EXIT_OK
-    result = apply_migration(
-        paths,
-        args.source,
-        args.dest,
-        args.session_uuid,
-        home_root=_home_root(),
-        check_processes=_check_processes(),
     )
-    _print(result, as_json)
     return EXIT_OK
 
 
-def cmd_verify(argv: list[str], as_json: bool) -> int:
-    parser = argparse.ArgumentParser(prog="codex-migrate verify")
-    parser.add_argument("profile")
-    parser.add_argument("session_uuid")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    as_json = as_json or args.json
+def cmd_verify(args: argparse.Namespace) -> int:
     payload = verify_destination(
-        runtime_paths(),
-        args.profile,
-        args.session_uuid,
-        home_root=_home_root(),
+        runtime_paths(), args.profile, args.session_uuid, home_root=_home_root()
     )
-    _print(payload, as_json)
+    _print(payload)
+    return EXIT_OK if payload["status"] == "INTEGRITY_VERIFIED" else EXIT_UNSUPPORTED
+
+
+def cmd_history(_: argparse.Namespace) -> int:
+    _print(list_history(runtime_paths()))
     return EXIT_OK
 
 
-def cmd_history(as_json: bool) -> int:
-    _print(list_history(runtime_paths()), as_json)
+def cmd_rollback(args: argparse.Namespace) -> int:
+    action = apply_rollback if args.apply else plan_rollback
+    _print(action(runtime_paths(), args.migration_id, check_processes=_check_processes()))
     return EXIT_OK
 
 
-def cmd_rollback(argv: list[str], as_json: bool) -> int:
-    parser = argparse.ArgumentParser(prog="codex-migrate rollback")
-    parser.add_argument("migration_id")
+def _add_mode(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    as_json = as_json or args.json
-    paths = runtime_paths()
-    if args.dry_run:
-        _print(plan_rollback(paths, args.migration_id, check_processes=_check_processes()), as_json)
-        return EXIT_OK
-    _print(apply_rollback(paths, args.migration_id, check_processes=_check_processes()), as_json)
-    return EXIT_OK
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, set[str]]:
+    parser = argparse.ArgumentParser(
+        prog="codex-migrate",
+        usage="codex-migrate [--version] [--json] [COMMAND ...]",
+        description="Migrate a Codex session between local profiles without changing the source.",
+        epilog=COMMANDS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--version", action="store_true")
+    commands = parser.add_subparsers(help=argparse.SUPPRESS, metavar="COMMAND")
+
+    def command(name: str, handler, *positionals: str, usage: str | None = None):
+        child = commands.add_parser(
+            name, prog=f"codex-migrate {name}", usage=usage, allow_abbrev=False
+        )
+        child.set_defaults(handler=handler)
+        for positional in positionals:
+            child.add_argument(positional)
+        return child
+
+    command("doctor", cmd_doctor)
+    command("profiles", cmd_profiles)
+    command("history", cmd_history)
+    command("inspect", cmd_inspect, "profile", "session_uuid")
+    command("verify", cmd_verify, "profile", "session_uuid")
+    listing = command("list", cmd_list, "profile")
+    listing.add_argument("--all", action="store_true")
+    listing.add_argument("--cwd")
+    _add_mode(command("rollback", cmd_rollback, "migration_id"))
+    _add_mode(
+        command(
+            MIGRATE,
+            cmd_migrate,
+            "source",
+            "dest",
+            "session_uuid",
+            usage="codex-migrate SOURCE DEST SESSION_UUID --dry-run|--apply",
+        )
+    )
+    return parser, set(commands.choices)
 
 
 def _ask(prompt: str) -> str:
@@ -189,126 +166,74 @@ def _ask(prompt: str) -> str:
         return ""
 
 
+def _pick(prompt: str, items: list, label: str):
+    choice = _ask(prompt)
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(items):
+        raise UsageError(f"invalid {label} selection")
+    return items[int(choice) - 1]
+
+
 def interactive() -> int:
     paths = runtime_paths()
+    options = {"home_root": _home_root(), "check_processes": _check_processes()}
     print(f"codex-migrate {__version__}")
     profiles = list_profiles(paths, home_root=_home_root())
     if not profiles:
         raise UsageError("no profiles found")
     for index, profile in enumerate(profiles, start=1):
         print(f"{index}. {profile.name} ({profile.codex_home})")
-    source_raw = _ask("Source profile number: ")
-    dest_raw = _ask("Destination profile number: ")
-    try:
-        source = profiles[int(source_raw) - 1]
-        dest = profiles[int(dest_raw) - 1]
-    except (ValueError, IndexError) as exc:
-        raise UsageError("invalid profile selection") from exc
-    sessions = list_sessions(source)
+    source = _pick("Source profile number: ", profiles, "profile")
+    dest = _pick("Destination profile number: ", profiles, "profile")
+    sessions = list_sessions(get_profile(paths, source.name, home_root=_home_root()))
     if not sessions:
         raise UsageError("source profile has no sessions")
     for index, session in enumerate(sessions, start=1):
-        title = session.title or "(untitled)"
-        print(f"{index}. {session.uuid} {session.compatibility} {title}")
-    choice = _ask("Session number: ")
-    try:
-        session = sessions[int(choice) - 1]
-    except (ValueError, IndexError) as exc:
-        raise UsageError("invalid session selection") from exc
-    print(json.dumps(session.to_dict(), indent=2))
-    plan = plan_migration(
-        paths,
-        source.name,
-        dest.name,
-        session.uuid,
-        home_root=_home_root(),
-        check_processes=_check_processes(),
-    )
-    print(json.dumps({"status": plan["status"], "reasons": plan["reasons"], "workspace": plan["workspace"]}, indent=2))
-    if plan["status"] not in {"READY", "FAST_FORWARD"}:
+        print(f"{index}. {session.uuid} {session.compatibility} {session.title or '(untitled)'}")
+    session = _pick("Session number: ", sessions, "session")
+    plan = plan_migration(paths, source.name, dest.name, session.uuid, **options)
+    _print({key: plan[key] for key in ("session", "status", "reasons", "warnings", "workspace")})
+    if plan["status"] not in APPLY_STATUSES:
         print("Migration is not READY or FAST_FORWARD. No data was written.")
-        return 3 if plan["status"] in {"BLOCKED", "CONFLICT", "DESTINATION_NEWER", "ALREADY_SYNCED"} else 4
-    confirm = _ask("Type APPLY to migrate or fast-forward, anything else cancels: ")
-    if confirm != "APPLY":
+        return EXIT_UNSUPPORTED if plan["status"] == "UNSUPPORTED" else EXIT_BLOCKED
+    if _ask("Type APPLY to migrate or fast-forward, anything else cancels: ") != "APPLY":
         print("Cancelled. No data was written.")
         return EXIT_OK
-    result = apply_migration(
-        paths,
-        source.name,
-        dest.name,
-        session.uuid,
-        home_root=_home_root(),
-        check_processes=_check_processes(),
-    )
-    print(json.dumps({"migration_id": result["migration_id"], "status": result["status"]}, indent=2))
-    verified = verify_destination(paths, dest.name, session.uuid, home_root=_home_root())
-    print(json.dumps({"verify": verified["status"]}, indent=2))
-    if plan.get("resume_command"):
-        print("Native resume command:")
-        print(plan["resume_command"])
+    result = apply_migration(paths, source.name, dest.name, session.uuid, **options)
+    _print({key: result[key] for key in ("migration_id", "status", "verification_status")})
+    print(f"Native resume command:\n{result['resume_command']}")
     return EXIT_OK
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    parser = build_parser()
-    # Manual dispatch so `codex1 codex2 UUID` works without a subcommand.
-    as_json = False
-    if "--json" in argv:
-        as_json = True
-        argv = [item for item in argv if item != "--json"]
+def _dispatch(argv: list[str]) -> int:
+    argv = [item for item in argv if item != "--json"]
     if not argv:
-        try:
-            return interactive()
-        except MigrateError as exc:
-            print(str(exc), file=sys.stderr)
-            return exc.exit_code
-    if argv[0] in {"-h", "--help", "help"}:
-        parser.print_help()
-        print(
-            "\nCommands:\n"
-            "  doctor\n"
-            "  profiles\n"
-            "  list PROFILE [--all] [--cwd PATH]\n"
-            "  inspect PROFILE SESSION_UUID\n"
-            "  SOURCE DEST SESSION_UUID --dry-run|--apply\n"
-            "  verify PROFILE SESSION_UUID\n"
-            "  history\n"
-            "  rollback MIGRATION_ID --dry-run|--apply\n"
-        )
-        return EXIT_OK
-    if argv[0] == "--version" or argv == ["--version"]:
+        return interactive()
+    parser, commands = build_parser()
+    if argv[0] == "help":
+        argv = ["--help"]
+    elif not argv[0].startswith("-") and argv[0] not in commands:
+        if len(argv) < 3:
+            raise UsageError(f"unknown command: {argv[0]}")
+        argv = [MIGRATE, *argv]
+    args = parser.parse_args(argv)
+    if args.version:
         print(__version__)
         return EXIT_OK
+    return args.handler(args)
+
+
+def main(argv: list[str] | None = None) -> int:
     try:
-        command = argv[0]
-        rest = argv[1:]
-        if command == "doctor":
-            return cmd_doctor(as_json)
-        if command == "profiles":
-            return cmd_profiles(as_json)
-        if command == "list":
-            return cmd_list(rest, as_json)
-        if command == "inspect":
-            return cmd_inspect(rest, as_json)
-        if command == "verify":
-            return cmd_verify(rest, as_json)
-        if command == "history":
-            return cmd_history(as_json)
-        if command == "rollback":
-            return cmd_rollback(rest, as_json)
-        if len(argv) >= 3 and command not in KNOWN:
-            return cmd_migrate(argv, as_json)
-        raise UsageError(f"unknown command: {command}")
+        return _dispatch(sys.argv[1:] if argv is None else argv)
     except MigrateError as exc:
-        print(str(exc), file=sys.stderr)
+        print(exc, file=sys.stderr)
         return exc.exit_code
-    except SystemExit:
-        raise
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return EXIT_ERROR
     except Exception as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
-
-
-# Imported by tests that want matrix data without running the CLI.
-__all__ = ["main", "MATRIX", "detect_codex_version", "inspect_session"]
+        return EXIT_ERROR

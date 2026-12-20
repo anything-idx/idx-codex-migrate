@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Remove the CLI wrapper only. Backups, history, and configuration stay in place.
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then

@@ -1,16 +1,8 @@
-"""Runtime path resolution.
-
-Production defaults are used only when those directories already exist or when
-CODEX_MIGRATE_RUNTIME=1. Source-tree and test runs stay inside an override
-directory so this phase does not create global runtime paths.
-"""
-
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
-
 
 DEFAULT_CONFIG = Path("/etc/codex-migrate/profiles.json")
 DEFAULT_STATE = Path("/var/lib/codex-migrate")
@@ -33,51 +25,41 @@ class RuntimePaths:
 
 def _env_path(name: str) -> Path | None:
     raw = os.environ.get(name)
-    if not raw:
-        return None
-    return Path(raw).expanduser()
+    return Path(raw).expanduser() if raw else None
 
 
-def runtime_paths() -> RuntimePaths:
-    override = _env_path("CODEX_MIGRATE_STATE")
-    config = _env_path("CODEX_MIGRATE_CONFIG")
-    if override is not None:
-        state = override
-        return RuntimePaths(
-            config_file=config or (state / "profiles.json"),
-            state_dir=state,
-            backup_dir=state / "backups",
-            migration_dir=state / "migrations",
-            log_dir=state / "logs",
-            lock_dir=state / "locks",
-            source_mode=True,
-        )
-
-    installed = os.environ.get("CODEX_MIGRATE_RUNTIME") == "1" or DEFAULT_STATE.exists()
-    if installed:
-        state = DEFAULT_STATE
-        return RuntimePaths(
-            config_file=config or DEFAULT_CONFIG,
-            state_dir=state,
-            backup_dir=state / "backups",
-            migration_dir=state / "migrations",
-            log_dir=DEFAULT_LOG,
-            lock_dir=DEFAULT_LOCK,
-            source_mode=False,
-        )
-
-    # Source checkout: keep mutable state out of global paths and out of Git.
-    state = REPO_ROOT / ".runtime"
-    local_config = REPO_ROOT / "config" / "profiles.json"
-    example = REPO_ROOT / "config" / "profiles.example.json"
+def _local_paths(state: Path, config_file: Path) -> RuntimePaths:
     return RuntimePaths(
-        config_file=config or (local_config if local_config.exists() else example),
+        config_file=config_file,
         state_dir=state,
         backup_dir=state / "backups",
         migration_dir=state / "migrations",
         log_dir=state / "logs",
         lock_dir=state / "locks",
         source_mode=True,
+    )
+
+
+def runtime_paths() -> RuntimePaths:
+    state = _env_path("CODEX_MIGRATE_STATE")
+    config = _env_path("CODEX_MIGRATE_CONFIG")
+    if state is not None:
+        return _local_paths(state, config or state / "profiles.json")
+    if os.environ.get("CODEX_MIGRATE_RUNTIME") == "1" or DEFAULT_STATE.exists():
+        return RuntimePaths(
+            config_file=config or DEFAULT_CONFIG,
+            state_dir=DEFAULT_STATE,
+            backup_dir=DEFAULT_STATE / "backups",
+            migration_dir=DEFAULT_STATE / "migrations",
+            log_dir=DEFAULT_LOG,
+            lock_dir=DEFAULT_LOCK,
+            source_mode=False,
+        )
+    local_config = REPO_ROOT / "config" / "profiles.json"
+    example = REPO_ROOT / "config" / "profiles.example.json"
+    return _local_paths(
+        REPO_ROOT / ".runtime",
+        config or (local_config if local_config.exists() else example),
     )
 
 

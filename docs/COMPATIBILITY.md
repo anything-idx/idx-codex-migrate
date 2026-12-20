@@ -13,13 +13,15 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 | Codex CLI | Apply | Notes |
 |---|---|---|
 | 0.179.0 | Allowed only for a supported session class | Other versions are refused for `--apply` |
-| Any other version | Refused | Re-verify rollout layout before widening the matrix |
+| Any other version, including pre-releases | Refused, dry-run reports `UNSUPPORTED` | Re-verify rollout layout before widening the matrix |
 
 ## Session classes on 0.179.0
 
 | Class | Discovery | Apply |
 |---|---|---|
 | Completed single rollout, no `history_base` | Yes | Yes, byte copy or fast-forward |
+| Single rollout whose last turn was interrupted | Yes | Yes, byte copy or fast-forward |
+| Compressed `.jsonl.zst` rollout on either side | Yes | `UNSUPPORTED` |
 | Compacted single rollout with replayable newest compaction | Yes | Yes, byte copy or fast-forward |
 | Same UUID, identical destination bytes | Yes | `ALREADY_SYNCED` |
 | Same UUID, destination is an older prefix | Yes | `FAST_FORWARD` |
@@ -51,6 +53,8 @@ Replayable means the newest compacted record has `replacement_history` and `wind
 
 ## Not verified
 
+- Native resume of a copied session whose last turn was interrupted.
+- How the destination refreshes its SQLite history projection after a fast-forward.
 - Native resume for multi-rollout, forked, or `history_base` sessions.
 - Native resume on a Codex CLI version other than `0.179.0`.
 - Resume when `cli_resume_account_check` is enabled and the destination login differs from the session creator.
