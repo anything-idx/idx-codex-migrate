@@ -7,7 +7,7 @@ Working directory: `/opt/codex-migrate`
 
 ## Result
 
-25 tests, all passed.
+26 tests, all passed.
 
 ## Covered cases
 

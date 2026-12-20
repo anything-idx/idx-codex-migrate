@@ -41,6 +41,7 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 
 ## Not verified
 
+- Process detection was checked read-only against live homes that export `CODEX_HOME`, and against a synthetic default home. A process is treated as active when its executable name is `codex` or starts with `codex-`.
 - Native `codex resume` of a migrated real or lab session.
 - Whether destination SQLite reconstruction lists the copied rollout.
 - Cross-user resume behavior when `cli_resume_account_check` is enabled or disabled on a live account.

@@ -63,8 +63,41 @@ def _cmdline(pid: str) -> str:
     return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
 
 
+def _comm(pid: str) -> str:
+    try:
+        return (Path("/proc") / pid / "comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _looks_like_codex(cmdline: str, comm: str = "") -> bool:
+    if comm == "codex" or comm.startswith("codex-"):
+        return True
+    first = cmdline.split(" ", 1)[0]
+    base = Path(first).name
+    if base == "codex" or base.startswith("codex-"):
+        return True
+    if first.endswith("/codex") or "/bin/codex" in first:
+        return True
+    if cmdline.rstrip().endswith("/codex") or "/codex " in cmdline:
+        return True
+    if cmdline.startswith("codex ") or " codex " in f" {cmdline} ":
+        return True
+    return False
+
+
+def _process_codex_home(pid: str) -> str | None:
+    explicit = _environ_value(pid, "CODEX_HOME")
+    if explicit:
+        return explicit
+    home = _environ_value(pid, "HOME")
+    if home:
+        return str(Path(home) / ".codex")
+    return None
+
+
 def codex_processes_for_home(codex_home: str) -> list[dict]:
-    """Return Codex processes whose CODEX_HOME matches. Does not signal them."""
+    """Return Codex processes whose effective home matches. Does not signal them."""
     found: list[dict] = []
     home = str(Path(codex_home).resolve())
     proc = Path("/proc")
@@ -74,26 +107,13 @@ def codex_processes_for_home(codex_home: str) -> list[dict]:
         if not entry.name.isdigit():
             continue
         cmdline = _cmdline(entry.name)
-        if not cmdline:
+        if not cmdline or not _looks_like_codex(cmdline, _comm(entry.name)):
             continue
-        first = cmdline.split(" ", 1)[0]
-        base = Path(first).name
-        looks_like_codex = (
-            base == "codex"
-            or first.endswith("/codex")
-            or cmdline.startswith("codex ")
-            or " codex " in f" {cmdline} "
-            or cmdline.rstrip().endswith("/codex")
-            or "/codex " in cmdline
-        )
-        if not looks_like_codex:
-            continue
-        env_home = _environ_value(entry.name, "CODEX_HOME")
+        env_home = _process_codex_home(entry.name)
         if env_home is None:
-            # Default home is ~/.codex only when CODEX_HOME is unset.
             continue
         try:
-            resolved = str(Path(env_home).resolve())
+            resolved = str(Path(env_home).expanduser().resolve())
         except OSError:
             resolved = env_home
         if resolved == home:

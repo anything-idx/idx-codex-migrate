@@ -100,6 +100,30 @@ class CliIntegration(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_default_home_process_is_detected(self) -> None:
+        sys.path.insert(0, str(ROOT / "src"))
+        from codex_migrate.locking import codex_processes_for_home
+
+        fake_home = self.root / "home"
+        default_codex = fake_home / ".codex"
+        default_codex.mkdir(parents=True)
+        fake_bin = self.root / "bin-default"
+        fake_bin.mkdir()
+        codex = fake_bin / "codex"
+        codex.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        os.chmod(codex, 0o755)
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env.pop("CODEX_HOME", None)
+        proc = subprocess.Popen(["/bin/bash", "-c", f"exec -a codex {codex}"], env=env)
+        try:
+            time.sleep(0.2)
+            found = codex_processes_for_home(str(default_codex))
+            self.assertTrue(any(item["pid"] == proc.pid for item in found))
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
