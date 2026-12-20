@@ -125,6 +125,12 @@ def plan_migration(
     elif session.compatibility != SUPPORTED:
         status = "UNSUPPORTED"
         reasons.extend(session.reasons)
+    elif session.classification == "compacted":
+        from .compatibility import COMPACTED_NATIVE_RESUME_VERIFIED
+
+        if not COMPACTED_NATIVE_RESUME_VERIFIED:
+            status = "UNSUPPORTED"
+            reasons.append("compacted migration awaits native resume verification")
     if dest_rollouts:
         status = "BLOCKED"
         reasons.append("destination already has this session UUID")
@@ -132,12 +138,14 @@ def plan_migration(
         status = "BLOCKED"
         reasons.append("source writer lock is present")
     if check_processes:
-        from .locking import codex_processes_for_home
+        from .locking import destination_conflict_reasons, source_conflict_reasons
 
-        dest_procs = codex_processes_for_home(str(dest_home))
-        if dest_procs:
+        for reason in source_conflict_reasons(str(source_home), session.rollout_paths):
             status = "BLOCKED"
-            reasons.append("destination profile has an active Codex process")
+            reasons.append(reason)
+        for reason in destination_conflict_reasons(str(dest_home)):
+            status = "BLOCKED"
+            reasons.append(reason)
 
     known_ids = {session_uuid}
     graph = build_graph([Path(item) for item in session.rollout_paths], known_ids)
@@ -277,6 +285,12 @@ def apply_migration(
             assert_same_hash(source_file, expected)
             if writer_lock_present(Path(plan["source_home"]), plan["session_uuid"]):
                 raise BlockedError("source writer lock appeared before commit")
+            if check_processes:
+                from .locking import source_conflict_reasons
+
+                late = source_conflict_reasons(plan["source_home"], [str(source_file)])
+                if late:
+                    raise BlockedError("; ".join(late))
             if dest_file.exists():
                 raise BlockedError("destination conflict appeared before commit")
             _exclusive_copy(staging_file, dest_file)

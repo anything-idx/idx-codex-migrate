@@ -68,6 +68,7 @@ def _scan_records(path: Path) -> dict:
     git_commit = None
     git_branch = None
     user_messages = 0
+    compacted_records: list[dict] = []
     with path.open("r", encoding="utf-8") as handle:
         for raw in handle:
             if not raw.strip():
@@ -99,7 +100,14 @@ def _scan_records(path: Path) -> dict:
                 cwd = payload.get("cwd") or cwd
             elif kind == "compacted" or kind == "compaction":
                 compacted = True
-                if payload.get("replacement_history") is not None:
+                compacted_records.append(
+                    {
+                        "has_replacement_history": isinstance(payload.get("replacement_history"), list),
+                        "has_window_number": payload.get("window_number") is not None,
+                        "has_resume_metadata": isinstance(payload.get("resume_metadata"), dict),
+                    }
+                )
+                if isinstance(payload.get("replacement_history"), list):
                     replacement_history = True
             elif kind == "event_msg":
                 event_type = payload.get("type")
@@ -126,6 +134,8 @@ def _scan_records(path: Path) -> dict:
         "title": title,
         "compacted": compacted,
         "replacement_history": replacement_history,
+        "compacted_records": compacted_records,
+        "compaction_replayable": _compaction_replayable(history_mode, compacted_records),
         "history_base": history_base,
         "forked": forked,
         "forked_from_id": forked_from_id,
@@ -139,6 +149,23 @@ def _scan_records(path: Path) -> dict:
     }
 
 
+def _compaction_replayable(history_mode: str | None, records: list[dict]) -> bool:
+    """Match Codex 0.179.0 select_input_compaction for a self-contained rollout.
+
+    Paginated history can bound replay when the newest compacted record has
+    replacement_history and window_number. Other history modes also need
+    resume_metadata. The tool never rewrites these records.
+    """
+    if not records:
+        return False
+    newest = records[-1]
+    if not newest["has_replacement_history"] or not newest["has_window_number"]:
+        return False
+    if history_mode == "paginated":
+        return True
+    return bool(newest["has_resume_metadata"])
+
+
 def classify(rollouts: list[Path], *, writer_lock: bool, scan: dict) -> tuple[str, str, list[str]]:
     reasons: list[str] = []
     classification = "single_rollout"
@@ -147,7 +174,10 @@ def classify(rollouts: list[Path], *, writer_lock: bool, scan: dict) -> tuple[st
         reasons.append("multiple rollout files")
     if scan["compacted"]:
         classification = "compacted" if classification == "single_rollout" else classification
-        reasons.append("compacted records present")
+        if scan.get("compaction_replayable"):
+            reasons.append("compacted records present")
+        else:
+            reasons.append("compacted records are not replayable")
     if scan["history_base"]:
         classification = "history_base" if classification == "single_rollout" else classification
         reasons.append("history_base present")
@@ -160,10 +190,21 @@ def classify(rollouts: list[Path], *, writer_lock: bool, scan: dict) -> tuple[st
     if scan["turn_status"] == "in_progress":
         reasons.append("turn still in progress")
         return classification, BLOCKED, reasons
-    if reasons:
+    unsupported = [
+        reason
+        for reason in reasons
+        if reason != "compacted records present"
+    ]
+    if unsupported:
         return classification, UNSUPPORTED, reasons
     if not rollouts:
         return "missing", BLOCKED, ["no rollout file"]
+    if scan["compacted"]:
+        return (
+            "compacted",
+            SUPPORTED,
+            ["completed single compacted rollout with replacement_history"],
+        )
     return "single_rollout", SUPPORTED, ["completed single rollout without history_base"]
 
 

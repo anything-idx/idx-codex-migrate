@@ -41,6 +41,7 @@ def write_rollout(
     cwd: str,
     title: str = "synthetic session",
     compacted: bool = False,
+    compacted_legacy: bool = False,
     history_base: str | None = None,
     forked_from_id: str | None = None,
     in_progress: bool = False,
@@ -88,12 +89,21 @@ def write_rollout(
             "payload": {"type": "task_started"},
         },
     ]
-    if compacted:
+    if compacted or compacted_legacy:
+        payload = {"message": ""}
+        if compacted:
+            payload.update(
+                {
+                    "replacement_history": [{"type": "message", "role": "user", "content": []}],
+                    "window_number": 1,
+                    "resume_metadata": {"last_started_turn_id": "turn-synthetic"},
+                }
+            )
         records.append(
             {
                 "timestamp": "2026-12-20T00:03:00.000Z",
                 "type": "compacted",
-                "payload": {"replacement_history": [{"type": "message", "role": "user"}]},
+                "payload": payload,
             }
         )
     if not in_progress:

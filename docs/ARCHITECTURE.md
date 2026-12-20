@@ -34,7 +34,7 @@ scripts/               install and uninstall
 1. Resolve profiles from config, then optional home discovery.
 2. Find sessions by scanning `sessions/` and, when asked, `archived_sessions/`.
 3. Treat rollout JSONL as the source of truth. `session_index.jsonl` supplies titles only. SQLite is opened read-only and is not required for existence.
-4. Classify the session. Only a completed single rollout without inherited history is `READY`.
+4. Classify the session. A completed single rollout is `READY` when it has no inherited history and, if compacted, the newest compaction is replayable.
 5. Dry-run prints the plan and writes nothing.
 6. Apply hashes the source, copies to a staging directory on the destination filesystem, rechecks the source hash and writer lock, then creates the destination file exclusively.
 7. Verify hashes and JSONL structure. This is not a resume test.

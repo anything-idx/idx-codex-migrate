@@ -125,16 +125,48 @@ class TestMigration(Lab):
                 self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
             )
 
-    def test_compacted_unsupported(self) -> None:
+    def test_verified_compacted_is_ready(self) -> None:
         self.add_single(compacted=True)
         plan = plan_migration(
             self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
         )
+        self.assertEqual(plan["session"]["classification"], "compacted")
+        self.assertEqual(plan["status"], "READY")
+        self.assertEqual(plan["session"]["compaction"], "replacement_history")
+
+    def test_legacy_compacted_unsupported(self) -> None:
+        self.add_single(compacted_legacy=True)
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
         self.assertEqual(plan["status"], "UNSUPPORTED")
-        with self.assertRaises(UnsupportedError):
-            apply_migration(
-                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
-            )
+        self.assertTrue(any("not replayable" in item for item in plan["reasons"]))
+
+    def test_verified_compacted_copy_preserves_bytes(self) -> None:
+        source = self.add_single(compacted=True)
+        before = source.read_bytes()
+        plan = plan_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        self.assertEqual(plan["status"], "READY")
+        result = apply_migration(
+            self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+        )
+        dest = Path(result["created_files"][0])
+        self.assertEqual(dest.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertIn(b'"type":"compacted"', dest.read_bytes())
+        self.assertIn(b"replacement_history", dest.read_bytes())
+        self.assertIn(b"window_number", dest.read_bytes())
+        self.assertIn(b"resume_metadata", dest.read_bytes())
+        verified = verify_destination(
+            self.paths, "codex2", SESSION_A, home_root=self.root, expected_sha256=plan["files"][0]["sha256"]
+        )
+        self.assertEqual(verified["status"], "INTEGRITY_VERIFIED")
+        rolled = apply_rollback(self.paths, result["migration_id"], check_processes=False)
+        self.assertEqual(rolled["status"], "ROLLED_BACK")
+        self.assertFalse(dest.exists())
+        self.assertEqual(source.read_bytes(), before)
 
     def test_multiple_rollouts_unsupported(self) -> None:
         self.add_single()
@@ -176,15 +208,34 @@ class TestMigration(Lab):
         self.assertEqual(plan["status"], "UNSUPPORTED")
         self.assertTrue(any("circular" in item for item in plan["reasons"]))
 
-    def test_writer_lock_blocks(self) -> None:
+    def test_stale_writer_lock_file_does_not_block(self) -> None:
         self.add_single()
         lock_dir = self.home1 / "thread-writer-locks"
         lock_dir.mkdir()
-        (lock_dir / f"{SESSION_A}.lock").write_text("held\n", encoding="utf-8")
+        (lock_dir / f"{SESSION_A}.lock").write_text("", encoding="utf-8")
         plan = plan_migration(
             self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
         )
-        self.assertEqual(plan["status"], "BLOCKED")
+        self.assertEqual(plan["status"], "READY")
+        self.assertTrue((lock_dir / f"{SESSION_A}.lock").exists())
+
+    def test_writer_lock_blocks(self) -> None:
+        import fcntl
+
+        self.add_single()
+        lock_dir = self.home1 / "thread-writer-locks"
+        lock_dir.mkdir()
+        lock_path = lock_dir / f"{SESSION_A}.lock"
+        handle = lock_path.open("a+")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            plan = plan_migration(
+                self.paths, "codex1", "codex2", SESSION_A, home_root=self.root, check_processes=False
+            )
+            self.assertEqual(plan["status"], "BLOCKED")
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
 
     def test_corrupted_jsonl(self) -> None:
         path = self.add_single(corrupt=True)
@@ -295,7 +346,7 @@ class TestMigration(Lab):
         with redirect_stdout(buf):
             code = main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("0.1.0", buf.getvalue())
+        self.assertIn("0.2.0", buf.getvalue())
 
     def test_uncommitted_workspace_warning(self) -> None:
         subprocess_mod = __import__("subprocess")

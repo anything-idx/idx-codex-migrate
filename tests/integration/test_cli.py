@@ -100,6 +100,29 @@ class CliIntegration(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_idle_app_server_does_not_block_dry_run(self) -> None:
+        fake_bin = self.root / "bin-daemon"
+        fake_bin.mkdir()
+        daemon = fake_bin / "codex"
+        daemon.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        os.chmod(daemon, 0o755)
+        env = self.env.copy()
+        env.pop("CODEX_MIGRATE_SKIP_PROCESS_CHECK", None)
+        env["CODEX_HOME"] = str(self.home2)
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", f"exec -a codex {daemon} app-server --listen unix://"],
+            env=env,
+        )
+        try:
+            time.sleep(0.2)
+            dry = self.run_cli(["codex1", "codex2", SESSION_A, "--dry-run", "--json"], env=env)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            payload = json.loads(dry.stdout)
+            self.assertEqual(payload["status"], "READY", payload.get("reasons"))
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
     def test_default_home_process_is_detected(self) -> None:
         sys.path.insert(0, str(ROOT / "src"))
         from codex_migrate.locking import codex_processes_for_home

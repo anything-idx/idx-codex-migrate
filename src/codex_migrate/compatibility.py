@@ -11,15 +11,19 @@ from .errors import UnsupportedError
 
 SUPPORTED_VERSIONS = {"0.179.0"}
 
+# Set after an authorized native resume of a migrated compacted rollout on 0.179.0.
+COMPACTED_NATIVE_RESUME_VERIFIED = True
+
 MATRIX = [
     {
         "version": "0.179.0",
         "tag": "rust-v0.179.0",
-        "status": "supported-mvp",
+        "status": "supported",
         "notes": (
-            "Single completed rollout without history_base may be copied "
-            "byte-for-byte. Compacted, multi-rollout, forked, and history_base "
-            "sessions stay UNSUPPORTED until native resume is tested."
+            "Single completed rollout may be copied byte-for-byte. "
+            "A compacted single rollout is supported only when the newest "
+            "compaction is replayable. Multi-rollout, forked, and history_base "
+            "sessions stay UNSUPPORTED."
         ),
     }
 ]

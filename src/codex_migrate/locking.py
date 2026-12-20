@@ -121,11 +121,174 @@ def codex_processes_for_home(codex_home: str) -> list[dict]:
     return found
 
 
+def _fd_flags(pid: str, fd_name: str) -> int | None:
+    try:
+        text = (Path("/proc") / pid / "fdinfo" / fd_name).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("flags:"):
+            try:
+                return int(line.split(":", 1)[1].strip(), 8)
+            except ValueError:
+                return None
+    return None
+
+
+def _open_paths(pid: str) -> list[tuple[str, int | None]] | None:
+    fd_dir = Path("/proc") / pid / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        return None
+    opened: list[tuple[str, int | None]] = []
+    for entry in entries:
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            return None
+        opened.append((target, _fd_flags(pid, entry.name)))
+    return opened
+
+
+def _writable(flags: int | None) -> bool:
+    if flags is None:
+        return True
+    return (flags & 0o3) in {0o1, 0o2}
+
+
+def classify_process(cmdline: str) -> str:
+    text = f" {cmdline} "
+    if " app-server daemon " in text or cmdline.rstrip().endswith("pid-update-loop"):
+        return "daemon-helper"
+    if " app-server" in text:
+        return "app-server"
+    if "codex-code-mode-host" in cmdline or " code-mode-host" in text:
+        return "helper"
+    return "tui"
+
+
+def thread_writer_held(home: Path, uuid: str) -> bool | None:
+    """Return True if the thread writer flock is held, False if free or absent.
+
+    None means the lock state could not be verified. The lock file is not
+    opened for writing and is never removed.
+    """
+    lock_path = home / "thread-writer-locks" / f"{uuid.lower()}.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        stat = lock_path.stat()
+    except OSError:
+        return None
+    try:
+        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    inode = str(stat.st_ino)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6 or parts[1] != "FLOCK":
+            continue
+        dev_inode = parts[5]
+        if dev_inode.endswith(f":{inode}"):
+            return True
+    return False
+
+
+def home_writer_locks_held(home: Path) -> bool | None:
+    lock_dir = home / "thread-writer-locks"
+    if not lock_dir.is_dir():
+        return False
+    try:
+        entries = list(lock_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.name == ".coordination.lock" or not entry.name.endswith(".lock"):
+            continue
+        thread_id = entry.name[: -len(".lock")]
+        held = thread_writer_held(home, thread_id)
+        if held is None:
+            return None
+        if held:
+            return True
+    return False
+
+
+def inspect_home_processes(codex_home: str) -> dict:
+    """Classify Codex processes for one home and whether they conflict with a file copy."""
+    processes = []
+    unverifiable = False
+    home = Path(codex_home).resolve()
+    for item in codex_processes_for_home(str(home)):
+        pid = str(item["pid"])
+        kind = classify_process(item["cmdline"])
+        opened = _open_paths(pid)
+        rollout_writes: list[str] = []
+        if opened is None:
+            unverifiable = True
+        else:
+            for target, flags in opened:
+                if "/sessions/" in target or "/archived_sessions/" in target:
+                    if target.endswith(".jsonl") and _writable(flags):
+                        rollout_writes.append(target)
+        conflict = kind == "tui" or bool(rollout_writes) or opened is None
+        processes.append(
+            {
+                "pid": item["pid"],
+                "kind": kind,
+                "cmdline": item["cmdline"],
+                "rollout_writes": rollout_writes,
+                "conflict": conflict,
+            }
+        )
+    locks_held = home_writer_locks_held(home)
+    if locks_held is None:
+        unverifiable = True
+    return {
+        "processes": processes,
+        "writer_locks_held": locks_held,
+        "unverifiable": unverifiable,
+    }
+
+
+def destination_conflict_reasons(codex_home: str) -> list[str]:
+    report = inspect_home_processes(codex_home)
+    reasons: list[str] = []
+    if report["unverifiable"]:
+        reasons.append("destination Codex process state could not be verified")
+    if report["writer_locks_held"]:
+        reasons.append("destination has an active session writer lock")
+    for item in report["processes"]:
+        if item["kind"] == "tui":
+            reasons.append(f"destination has an interactive Codex process: {item['pid']}")
+        if item["rollout_writes"]:
+            reasons.append(f"destination process {item['pid']} is writing a rollout")
+    return reasons
+
+
+def source_conflict_reasons(codex_home: str, rollout_paths: list[str]) -> list[str]:
+    report = inspect_home_processes(codex_home)
+    reasons: list[str] = []
+    if report["unverifiable"]:
+        reasons.append("source Codex process state could not be verified")
+    wanted = {str(Path(path).resolve()) for path in rollout_paths}
+    for item in report["processes"]:
+        for target in item["rollout_writes"]:
+            try:
+                resolved = str(Path(target).resolve())
+            except OSError:
+                resolved = target
+            if resolved in wanted:
+                reasons.append(f"source rollout is open for write by pid {item['pid']}")
+    return reasons
+
+
 def assert_destination_idle(codex_home: str) -> None:
-    processes = codex_processes_for_home(codex_home)
-    if processes:
-        pids = ", ".join(str(item["pid"]) for item in processes)
+    reasons = destination_conflict_reasons(codex_home)
+    if reasons:
         raise BlockedError(
-            f"destination profile has active Codex process(es): {pids}. "
-            "Stop them yourself before apply; this tool does not kill processes."
+            "; ".join(reasons)
+            + ". This tool does not kill processes, restart daemons, or delete locks."
         )

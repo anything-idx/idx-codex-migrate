@@ -10,9 +10,9 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 
 ## Matrix
 
-| Codex CLI | MVP apply | Notes |
+| Codex CLI | Apply | Notes |
 |---|---|---|
-| 0.179.0 | Allowed only for supported session class | Other versions are refused for `--apply` |
+| 0.179.0 | Allowed only for a supported session class | Other versions are refused for `--apply` |
 | Any other version | Refused | Re-verify rollout layout before widening the matrix |
 
 ## Session classes on 0.179.0
@@ -20,7 +20,8 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 | Class | Discovery | Apply |
 |---|---|---|
 | Completed single rollout, no `history_base` | Yes | Yes, byte copy |
-| Compacted | Yes | `UNSUPPORTED` until native resume is tested |
+| Compacted single rollout with replayable newest compaction | Yes | Yes, byte copy |
+| Compacted rollout whose newest compaction is not replayable | Yes | `UNSUPPORTED` |
 | Multiple rollouts | Yes | `UNSUPPORTED` |
 | Forked | Yes | `UNSUPPORTED` |
 | `history_base` | Yes | `UNSUPPORTED` |
@@ -28,20 +29,25 @@ Release tag referenced: [rust-v0.179.0](https://github.com/openai/codex/releases
 | Circular dependency | Yes | `UNSUPPORTED` |
 | Active writer or in-progress turn | Yes | `BLOCKED` |
 
+Replayable means the newest compacted record has `replacement_history` and `window_number`. Paginated history can stop there. Other history modes also need `resume_metadata`. The tool never rewrites those records.
+
 ## Upstream notes rechecked
 
-- [Issue #69055](https://github.com/openai/codex/issues/69055): copying rollouts without the matching history projection can drop inherited paginated history. This is why MVP does not copy only the latest file of a `history_base` session.
-- [Issue #50859](https://github.com/openai/codex/issues/50859): a persistent app-server can keep previous auth after `auth.json` changes inside one home. This tool migrates between separate homes and does not swap credentials. Destination Codex processes must be idle before apply.
-- [Issue #20165](https://github.com/openai/codex/issues/20165): the resume picker can omit a session that direct UUID resume can still open. Discovery in this tool scans rollout files and does not trust the picker.
+- [Issue #69055](https://github.com/openai/codex/issues/69055): copying rollouts without the matching history projection can drop inherited paginated history. This is why the tool does not copy only the latest file of a `history_base` session.
+- [Issue #50859](https://github.com/openai/codex/issues/50859): a persistent app-server can keep previous auth after `auth.json` changes inside one home. This tool migrates between separate homes and does not swap credentials.
+- [Issue #20165](https://github.com/openai/codex/issues/20165): the resume picker can omit a session that direct UUID resume can still open. Discovery scans rollout files and does not trust the picker.
+- [PR #58890](https://github.com/openai/codex/pull/58890): `cli_resume_account_check` is disabled by default. When enabled, UUID resume rejects a creator user or account mismatch. This tool does not enable or bypass that check.
 
 ## Verified locally
 
 - CLI reports `0.179.0`.
 - Synthetic tests cover the matrix above.
+- An authorized production copy of one compacted paginated session kept the source bytes unchanged and resumed on the destination profile with read-only sandbox. The destination continued from the prior context. Session content is not stored in this repository.
+- Idle managed app-server daemons did not hold the tested session writer lock.
 
 ## Not verified
 
-- Process detection was checked read-only against live homes that export `CODEX_HOME`, and against a synthetic default home. A process is treated as active when its executable name is `codex` or starts with `codex-`.
-- Native `codex resume` of a migrated real or lab session.
-- Whether destination SQLite reconstruction lists the copied rollout.
-- Cross-user resume behavior when `cli_resume_account_check` is enabled or disabled on a live account.
+- Native resume for multi-rollout, forked, or `history_base` sessions.
+- Native resume on a Codex CLI version other than `0.179.0`.
+- Resume when `cli_resume_account_check` is enabled and the destination login differs from the session creator.
+- Whether every destination picker lists the copied rollout after SQLite reconstruction.

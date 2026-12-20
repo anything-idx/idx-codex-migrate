@@ -1,6 +1,6 @@
 # Install
 
-Global installation is prepared but not performed in the current phase.
+The CLI is installed at `/usr/local/bin/codex-migrate` and reads the source tree in `/opt/codex-migrate`.
 
 ## Requirements
 
@@ -9,9 +9,9 @@ Global installation is prepared but not performed in the current phase.
 - `codex` CLI on `PATH`
 - root, for the planned install paths
 
-## Planned install
+## Install
 
-After approval:
+Re-run only when the wrapper or runtime directories need to be restored:
 
 ```bash
 cd /opt/codex-migrate
@@ -29,13 +29,13 @@ The script:
 
 The install is safe to re-run. Existing configuration is kept.
 
-## Source-tree use before install
+## Source-tree use
 
 ```bash
 /opt/codex-migrate/codex-migrate --help
 ```
 
-Mutable state for source runs stays under `/opt/codex-migrate/.runtime` if an apply is executed. Tests use a temporary `CODEX_MIGRATE_STATE`.
+The installed wrapper sets `CODEX_MIGRATE_RUNTIME=1`, so apply state goes to `/var/lib/codex-migrate`. A source run without that variable keeps mutable state under `/opt/codex-migrate/.runtime`. Tests use a temporary `CODEX_MIGRATE_STATE`.
 
 ## Uninstall
 

@@ -2,29 +2,31 @@
 
 `codex-migrate` copies one Codex session from one local profile to another on the same machine. It keeps the session UUID and the original rollout bytes so the destination profile can continue with native `codex resume`.
 
-MVP version: `0.1.0`.
+Version: `0.2.0`.
 
 This tool does not create a new session and paste the old prompt. It does not read `auth.json`, rewrite account metadata, or edit SQLite.
 
-## What MVP supports
+## What this version supports
 
 Supported for `--apply`:
 
 - One completed rollout file
 - No `history_base`
-- No compaction record
 - No fork parent
 - No active writer lock
 - Destination does not already contain the UUID
 - Codex CLI `0.179.0`
+- A compacted rollout only when the newest compaction has `replacement_history` and `window_number`, and paginated history or `resume_metadata`
 
 Marked `UNSUPPORTED` and refused:
 
-- Compacted sessions
+- Compacted rollouts whose newest compaction is not replayable
 - Multiple rollouts
 - Forked sessions
 - Sessions with `history_base`
 - Missing or circular dependencies
+
+An idle app-server daemon does not block a copy. An interactive Codex process, an active writer lock, or a process writing the rollout does block it.
 
 A successful file copy is `FILES_COPIED` / `INTEGRITY_VERIFIED`. That is not proof that native resume restored the full context.
 
@@ -105,17 +107,18 @@ Rollback does not edit SQLite or `session_index.jsonl`. If Codex already rebuilt
 | Symptom | What to check |
 |---|---|
 | `BLOCKED` and writer lock | A Codex process may still be writing the source session |
-| `BLOCKED` and destination process | Exit the destination TUI and daemon yourself; the tool will not kill them |
-| `UNSUPPORTED` | Session is compacted, forked, multi-rollout, or has `history_base` |
+| `BLOCKED` and destination process | Exit the destination TUI yourself; the tool will not kill processes or restart daemons |
+| `UNSUPPORTED` | Session is a non-replayable compaction, forked, multi-rollout, or has `history_base` |
 | UUID conflict | Destination already has that session |
 | Codex version error | MVP apply allows only `0.179.0` |
 | Resume rejected for account | Stop. Do not rewrite creator IDs or copy credentials |
 
 ## Known limitations
 
-- Native resume and full context preservation are not verified in this MVP build.
+- Native resume was verified for one authorized compacted paginated session on Codex CLI `0.179.0`. Other session classes remain unverified.
 - SQLite is read-only and is not copied.
-- The destination picker may hide a migrated session because of account or provider filters. Direct UUID resume is the intended continuation path, and even that must be tested in a lab.
+- The destination picker may hide a migrated session because of account or provider filters. Direct UUID resume is the intended continuation path.
+- `cli_resume_account_check` is not changed by this tool. If that check is enabled and the destination account does not match the session creator, native resume can refuse the session.
 - Issue [openai/codex#69055](https://github.com/openai/codex/issues/69055) is why `history_base` sessions stay unsupported.
 - Workspace warnings do not change Git state.
 

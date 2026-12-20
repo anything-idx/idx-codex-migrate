@@ -28,9 +28,9 @@ Logs record migration IDs, profile names, session UUIDs, and status. They do not
 
 The tool inspects `/proc`. It does not kill processes, delete writer locks, or restart app-server. A migration lock is not evidence that Codex has stopped writing.
 
-## What this phase did not do
+## Production verification boundary
 
-- No real session was migrated.
-- No real session was resumed.
-- No global runtime directory was created.
-- Production `CODEX_HOME` directories were not modified.
+- One authorized compacted session was copied to the destination profile and resumed there.
+- The source rollout was not modified.
+- Credentials were not copied, and creator metadata was not rewritten.
+- Backups, manifests, and rollout copies stay outside Git.

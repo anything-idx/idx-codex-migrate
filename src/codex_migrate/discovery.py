@@ -23,17 +23,18 @@ def _home(profile: Profile) -> Path:
 
 
 def writer_lock_present(home: Path, uuid: str) -> bool:
-    lock_dir = home / "thread-writer-locks"
-    if not lock_dir.is_dir():
-        return False
-    uuid = uuid.lower()
-    try:
-        for entry in lock_dir.iterdir():
-            if uuid in entry.name.lower():
-                return True
-    except OSError:
-        return False
-    return False
+    """True only when Codex currently holds the thread writer flock.
+
+    A leftover `{uuid}.lock` file is not treated as an active writer. The file
+    is never deleted by this tool.
+    """
+    from .locking import thread_writer_held
+
+    held = thread_writer_held(home, uuid)
+    if held is None:
+        # Unreadable lock state is unsafe; callers treat True as blocked.
+        return True
+    return held
 
 
 def _iter_rollouts(root: Path) -> list[Path]:

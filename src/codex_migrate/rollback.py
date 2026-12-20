@@ -56,11 +56,12 @@ def plan_rollback(
         status = "BLOCKED"
         reasons.append("destination writer lock is present")
     if check_processes and dest_home:
-        from .locking import codex_processes_for_home
+        from .locking import destination_conflict_reasons
 
-        if codex_processes_for_home(dest_home):
+        conflict = destination_conflict_reasons(dest_home)
+        if conflict:
             status = "BLOCKED"
-            reasons.append("destination profile has an active Codex process")
+            reasons.extend(conflict)
     return {
         "status": status,
         "reasons": reasons,
