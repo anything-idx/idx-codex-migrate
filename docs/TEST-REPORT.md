@@ -1,35 +1,81 @@
 # Test report
 
 Date: 2026-12-20
-Tool: codex-migrate 0.4.0
-Command: `python3 -m unittest discover -s tests -t . -v`
-Working directory: `/opt/codex-migrate`
+Tool: codex-migrate 0.5.0
+
+## Commands
+
+```bash
+python3 -m unittest discover -s tests -t .
+tests/native/run.sh
+```
+
+The first command uses a fake `codex` and temporary homes. The second one runs the real `codex` binary in a `bwrap` sandbox: no network, read-only system, temporary profiles, and a local model server. It uses no account and no quota. Without the sandbox, the native tests are skipped.
 
 ## Result
 
-79 tests, all passed. Tests use a fake `codex` executable and temporary homes, so no installed CLI is needed.
+| Suite | Tests | Result | Repeated runs |
+|---|---|---|---|
+| Unit and CLI | 127 | Passed | 20 of 20 passed, on four parallel workers |
+| Native, Codex CLI 0.179.0 | 16 | Passed | 20 of 20 passed, on four parallel workers |
 
-## Covered cases
+## Native resume checks
+
+Each check reads the conversation back through the Codex app-server and, where the session continues, inspects the request that Codex sends to the model.
+
+| Case | Checked |
+|---|---|
+| 12 migrations among four profiles, new work with a tool call after each | Every earlier question and tool result reaches the model, all turns are displayed, one rollout per profile, one list entry |
+| Compaction in both directions | The compacted context is identical after each migration |
+| App-server that stays running and had the session loaded before | It shows and continues the migrated history |
+| Settings changed in the older profile | No conflict, full history displayed |
+| New work in both profiles | `CONFLICT`, both histories intact |
+| Rollback after Codex indexed the newer history | Removed turns disappear, new turns appear |
+| Codex killed in the middle of a turn | The turn is shown as interrupted, the session continues in both profiles |
+| Cut-off last record | The session continues in both profiles |
+| Codex and the tool at the same time | Each refuses while the other holds the session. Other sessions keep working |
+| Compressed source | Source unchanged, destination plain, round trip complete |
+| Archived destination, with and without its file | Full history after `codex unarchive` |
+| Reverted session | All branches displayed in an existing and in a new profile, rollback selects the earlier branch |
+| Forked session | Refused without its parent, complete after the parent was migrated |
+
+Removing the index reset, the branch index copy, the branch selection, the writer lock, or the settings rule from the source makes a native test fail.
+
+## Unit and CLI coverage
 
 | Area | Cases |
 |---|---|
-| Session scan | Completed, interrupted, and running turns, event aliases, compaction, forks, embedded parent metadata, `history_base`, multiple and compressed rollouts, corrupted input |
-| Discovery | Titles, unreadable sessions, `--cwd` normalization, archived sessions, no writes while listing |
-| Processes and locks | Argument-based classification, prompts that mention `app-server`, idle and writing app-server, exited or unreadable processes, held and stale writer locks, exclusive migration lock |
-| Planning | Unsupported classes and versions, symlinked destinations, permissions, shell-safe resume command, workspace state |
-| Apply | Byte and mtime preservation, sync states, source or destination changes and writer locks before commit, no overwrite, disk failure, stale staging file, private state files |
-| Rollback | Copy and fast-forward, changed, moved, or missing destination, damaged backup, interrupt and `SIGKILL` around publish, repeated rollback, path confinement, 0.1.0 manifests, invalid IDs |
-| CLI | Full cycle, exit codes, interactive selection, closed pipe, self-detection |
+| Round trips | 40 migrations between two profiles, 20 through four profiles, alternating order, repeated apply |
+| Comparison | 400 random pairs against a direct prefix search, settings records, unknown and damaged records |
+| Crash recovery | `SIGKILL` at nine points of an apply and five points of a rollback, each followed by a successful retry |
+| Locks | Codex writer lock protocol, busy coordination lock, leftover lock files, symlinked lock file, processes writing a rollout |
+| Safety | Symlinks, permissions, path confinement, damaged backups and manifests, no overwrite, disk failure, locked database, no conversation text in state files |
+| Rollback | Manifests of 0.1.0 and 0.4.0 format, changed, moved, forked, and reverted sessions |
 
-## Additional checks for this release
+## Mutation testing
 
-- 33 deliberate source mutations were each detected by the suite.
-- The full suite passed 20 runs, five in sequence on each of four parallel workers, with `ResourceWarning` as an error.
-- Listing 106 local sessions gave the same data as 0.3.0, except for 10 interrupted sessions that are now supported and 20 sessions that now have a title.
-- A 37 MB copy of a local session went through copy, verify, rollback, fast-forward, and rollback in temporary homes with identical bytes.
+459 generated source mutations in 13 modules: 405 were detected. The other 54 were reviewed one by one. Most cannot be seen by a test: disk flushes, default values, polling details, and checks that repeat an earlier one. The rest concern display titles, handling of invalid list input, and boundary cases without effect on stored data.
 
-## Production boundary
+## Performance
 
-No production profile was modified in this release step. Dry-runs against local profiles left the rollout trees unchanged.
+Synthetic data, same machine, median of five runs each, alternating order. The profile holds 151 sessions with 283 MB. The migrated session has 156 MB.
 
-File copy or fast-forward success is not evidence of native resume.
+| Operation | 0.4.0 time | 0.5.0 time | 0.4.0 read / written | 0.5.0 read / written |
+|---|---|---|---|---|
+| List 151 sessions | 1.50 s | 1.35 s | 285 / 0 MB | 285 / 0 MB |
+| List one small session | 0.07 s | 0.07 s | 1 / 0 MB | 2 / 0 MB |
+| Plan, new copy | 0.93 s | 0.88 s | 158 / 0 MB | 315 / 0 MB |
+| Apply, new copy | 3.13 s | 1.65 s | 1410 / 313 MB | 784 / 157 MB |
+| Plan, fast-forward | 1.66 s | 1.14 s | 581 / 0 MB | 455 / 0 MB |
+| Apply, fast-forward | 4.64 s | 2.51 s | 2255 / 454 MB | 1347 / 297 MB |
+| Plan, already synced | 1.79 s | 1.09 s | 628 / 0 MB | 471 / 0 MB |
+| Verify | 0.94 s | 0.76 s | 158 / 0 MB | 158 / 0 MB |
+
+Peak memory is 17 to 20 MB for 0.4.0 and 19 to 23 MB for 0.5.0. It does not grow with the session. Backup size is 0 MB instead of 157 MB for a new copy, and 141 MB instead of 297 MB for the fast-forward.
+
+## Not covered
+
+- Native resume with a real account and the real model service
+- Other Codex CLI versions
+
+No production profile or session was used or modified.
