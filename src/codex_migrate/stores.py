@@ -60,10 +60,10 @@ def _read(profile: Profile, uuid: str, paths: list[Path]) -> Transcript:
     )
     try:
         transcript = (claude if profile.tool == "claude" else grok).read(info, path)
-        if not isinstance(info.cwd, str) or not os.path.isabs(info.cwd) or "\x00" in info.cwd:
-            raise UnsupportedError("session has no absolute workspace path")
         if not transcript.messages:
             raise UnsupportedError("session has no visible conversation")
+        if not isinstance(info.cwd, str) or not os.path.isabs(info.cwd) or "\x00" in info.cwd:
+            raise UnsupportedError("session has no absolute workspace path")
         info.title = info.title or transcript.messages[0].text.splitlines()[0][:120]
         for message in transcript.messages:
             milliseconds(message.timestamp)

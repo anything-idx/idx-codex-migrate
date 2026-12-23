@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .errors import IntegrityError, UnsupportedError
 from .session import SessionInfo
-from .transcript import Message, Transcript, content_text, records
+from .transcript import Message, Transcript, content_text, records, timestamp
 
 
 def project_name(cwd: str) -> str:
@@ -25,20 +25,34 @@ def active(home: Path, uuid: str) -> bool:
             continue
         try:
             data = json.loads(file.read_bytes())
-            if data.get("sessionId") == uuid and Path(f"/proc/{int(data['pid'])}").exists():
-                return True
+            if data.get("sessionId") != uuid:
+                continue
+            process = Path(f"/proc/{int(data['pid'])}")
         except (ValueError, KeyError, AttributeError, TypeError, OSError):
             continue
+        if not process.exists():
+            continue
+        if data.get("procStart") is None:
+            return True
+        try:
+            stat = (process / "stat").read_bytes()
+            start = stat.rsplit(b")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return True
+        if not start.isdigit() or start.decode() == str(data["procStart"]):
+            return True
     return False
 
 
 def read(info: SessionInfo, path: Path) -> Transcript:
     transcript = Transcript(info, path)
     chain = {}
+    stamp = None
     for record in records(path):
         kind = record.get("type")
         if record.get("isSidechain"):
             continue
+        stamp = record.get("timestamp") or stamp
         if kind == "custom-title":
             info.title = record.get("customTitle")
         if kind in ("user", "assistant", "system", "attachment") and record.get("uuid"):
@@ -49,24 +63,47 @@ def read(info: SessionInfo, path: Path) -> Transcript:
                 parent = transcript.parent
             chain[record["uuid"]] = (parent, None)
             transcript.parent = record["uuid"]
-        if kind not in ("user", "assistant"):
+        if kind == "attachment":
+            attachment = record.get("attachment")
+            if not isinstance(attachment, dict):
+                continue
+            if not record.get("timestamp"):
+                stamp = attachment.get("timestamp") or stamp
+            if (
+                attachment.get("type") != "queued_command"
+                or attachment.get("commandMode") != "prompt"
+                or attachment.get("isMeta")
+            ):
+                continue
+            origin = attachment.get("origin")
+            if origin is not None and (
+                not isinstance(origin, dict) or origin.get("kind") != "human"
+            ):
+                continue
+            kind = "user"
+            message = dict(role=kind, content=attachment.get("prompt"))
+        elif kind in ("user", "assistant"):
+            message = record.get("message")
+        else:
             continue
         if not record.get("uuid"):
             raise IntegrityError("Claude message has no UUID")
         if record.get("sessionId", info.uuid) != info.uuid:
             raise IntegrityError("Claude sessionId does not match filename")
-        message = record.get("message")
         if not isinstance(message, dict) or message.get("role") != kind:
             raise IntegrityError("invalid Claude message")
-        stamp = record.get("timestamp")
+        if not stamp:
+            stamp = timestamp(path.stat().st_mtime_ns // 1_000_000)
         info.cwd = info.cwd or record.get("cwd")
         info.created = info.created or stamp
         info.updated = stamp
-        info.model = message.get("model") or info.model
+        model = message.get("model")
+        if model and model not in ("<synthetic>", "imported"):
+            info.model = model
         info.cli_version = record.get("version") or info.cli_version
         if record.get("isCompactSummary"):
             info.compaction = "summary"
-        elif not record.get("isMeta"):
+        elif not record.get("isMeta") and not record.get("isApiErrorMessage"):
             text = content_text(message.get("content"))
             if text.strip():
                 chain[transcript.parent] = (parent, Message(kind, text, stamp))
@@ -94,7 +131,7 @@ def encode(source: Transcript, current: Transcript | None):
         if msg.role == "assistant":
             message.update(
                 id="msg_" + mid,
-                model="imported",
+                model="<synthetic>",
                 type="message",
                 content=[dict(type="text", text=msg.text)],
                 stop_reason="end_turn",

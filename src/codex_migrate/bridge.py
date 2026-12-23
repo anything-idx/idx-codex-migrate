@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import __version__, claude, codex_import, grok, stores
 from .codex_state import selected_rollout
-from .compatibility import detect_version, parse_version, session_version_issue, version_issue
+from .compatibility import check_cli_version, detect_version, parse_version, session_version_issue
 from .discovery import index_rollouts, load_session
 from .errors import BlockedError, IntegrityError, UnsupportedError, UsageError
 from .locking import processes_writing
@@ -34,8 +34,6 @@ from .transcript import (
     read_codex,
 )
 from .workspace import inspect_workspace
-
-VERSIONS = {"claude": "2.1.353", "grok": "2.0.25"}
 
 
 def _read(profile: Profile, uuid: str, leased: bool) -> Transcript:
@@ -162,23 +160,20 @@ def _files(dest, target, source, current, status):
     return files
 
 
-def _versions(source: Profile, dest: Profile, transcript: Transcript) -> dict[str, str]:
+def _versions(
+    source: Profile, dest: Profile, transcript: Transcript, warnings: list[str]
+) -> dict[str, str]:
     versions = {}
     for tool in sorted({source.tool, dest.tool}):
         detected = detect_version(tool)
         versions[tool] = detected.raw
-        if tool == "codex":
-            issue = version_issue(detected.version)
-            if source.tool == tool:
-                issue = issue or session_version_issue(
-                    transcript.info.cli_version, detected.version
-                )
+        warning = check_cli_version(tool, detected.version)
+        if warning:
+            warnings.append(warning)
+        if source.tool == tool == "codex":
+            issue = session_version_issue(transcript.info.cli_version, detected.version)
             if issue:
                 raise UnsupportedError(issue)
-        elif detected.version != VERSIONS[tool]:
-            raise UnsupportedError(
-                f"{tool} {detected.version} is untested; expected {VERSIONS[tool]}"
-            )
     return versions
 
 
@@ -208,7 +203,7 @@ def _prepare(plan: dict, source: Profile, dest: Profile, directory: Path | None)
     plan.update(session=info.to_dict(), workspace=inspect_workspace(info))
     if info.compatibility == BLOCKED:
         raise BlockedError("; ".join(info.reasons))
-    versions = _versions(source, dest, transcript)
+    versions = _versions(source, dest, transcript, plan["warnings"])
     if dest.tool == "codex" and source.tool != "codex":
         check_path(Path(dest.home), Path(dest.home) / "config.toml")
     try:

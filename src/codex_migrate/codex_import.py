@@ -58,7 +58,7 @@ def _config(home: Path) -> dict:
     except (ValueError, OSError) as exc:
         raise UnsupportedError(f"cannot parse destination {path}") from exc
     if "profile" in config:
-        raise UnsupportedError("Codex 0.179.0 does not support legacy profile in config.toml")
+        raise UnsupportedError("Codex does not support the legacy profile key in config.toml")
     sqlite_home = config.get("sqlite_home", os.environ.get("CODEX_SQLITE_HOME", str(home)))
     if not _text(sqlite_home) or home / Path(sqlite_home).expanduser() / STATE_DB != _database(
         home, STATE_DB
@@ -167,17 +167,14 @@ def verify_import(home: Path, session) -> Model:
     settings = destination_model(home, settings)
     _state(home)
     row = _read_one(home, STATE_DB, SELECT, session.uuid)
-    if (
-        not row
-        or row[1:] != settings
+    if row is not None and (
+        row[1:] != settings
         or not any(
             path.removesuffix(".zst") == row[0].removesuffix(".zst")
             for path in session.rollout_paths
         )
     ):
-        raise IntegrityError(
-            "Codex threads index is missing or disagrees with rollout model settings"
-        )
+        raise IntegrityError("Codex threads index disagrees with rollout path or model settings")
     return settings
 
 

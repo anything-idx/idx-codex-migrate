@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2 - 2026-12-23
+
+- Allow verification and mixed transfers after a native Codex copy of an import, even before Codex creates the thread index row.
+- Support Codex 0.180.0 alongside 0.179.0. Accept plain Claude Code 2.1.x releases from 2.1.353 onward and warn above 2.1.357. Grok Build stays pinned to 2.0.25.
+- Mark converted Claude replies as `<synthetic>` so Claude can use the profile default or restore the session's own model. Earlier imports can still show a harmless warning once about the model `imported`. Claude uses the default model.
+- Include the workspace path in new Grok imports. Grok chooses and records the profile default on first resume and may display a one-time notice.
+- Test interactive resume without model overrides and verify which model receives the earlier conversation.
+- Preserve queued human prompts in Claude history and exclude API error text. Sessions imported from Claude by an earlier release that contain queued prompts or API error records can now compare as `CONFLICT`. Nothing is changed in that case.
+- Check Claude process start times so a reused PID no longer blocks migration. Report a missing conversation before a missing workspace path.
+
 ## 0.6.1 - 2026-12-21
 
 - Fix Codex resume after Grok and Claude imports. Validate destination model settings, write provider and turn context, and verify the thread index. Reapply to repair an untouched 0.6.0 import.

@@ -200,9 +200,8 @@ def _write(db, source, current):
             manifestVersion=1,
         )
         listing = dict(title=info.title or source.messages[0].text[:120])
-        root = bytearray(
-            _message(db, "system", "") + _message(db, "user", "<user_info>\n</user_info>")
-        )
+        user_info = f"<user_info>\nWorkspace Path: {info.cwd}\n</user_info>"
+        root = bytearray(_message(db, "system", "") + _message(db, "user", user_info))
         root.extend(
             _field(9, Path(info.cwd).as_uri())
             + _field(10, 1)

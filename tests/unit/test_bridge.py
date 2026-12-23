@@ -5,7 +5,8 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from codex_migrate import bridge, migration
+from codex_migrate import bridge, grok, migration, stores
+from codex_migrate.compatibility import CLAUDE_TESTED, GROK_VERSION
 from codex_migrate.discovery import list_sessions, load_session
 from codex_migrate.errors import BlockedError, IntegrityError, UnsupportedError, UsageError
 from codex_migrate.profiles import list_profiles
@@ -30,7 +31,7 @@ class Bridge(Lab):
             grok=dict(grok_home=str(self.grok)),
         )
         self.config.write_text(json.dumps(dict(profiles=profiles, discover_homes=False)))
-        for name, version in bridge.VERSIONS.items():
+        for name, version in (("claude", CLAUDE_TESTED), ("grok", GROK_VERSION)):
             binary = self.codex.parent / name
             binary.write_text(f"#!/bin/sh\necho {name} {version}\n")
             binary.chmod(0o700)
@@ -64,12 +65,74 @@ class Bridge(Lab):
         )
         return path
 
+    def queue(self, prompt, **extra):
+        attachment = dict(type="queued_command", commandMode="prompt", prompt=prompt)
+        attachment.update(extra.pop("attachment", {}))
+        return self.add_claude(
+            None, type="attachment", message=None, attachment=attachment, **extra
+        )
+
+    def claude_messages(self):
+        return stores.load(self.profile("claude"), SESSION_A).messages
+
     def index_row(self):
         with sqlite3.connect(self.state) as db:
             return db.execute(
                 "SELECT model_provider, model, reasoning_effort FROM threads WHERE id = ?",
                 (SESSION_A,),
             ).fetchone()
+
+    def claude_plan(self, version):
+        (self.codex.parent / "claude").write_text(f"#!/bin/sh\necho '{version} (Claude Code)'\n")
+        return self.plan(dest="claude")
+
+    def test_claude_supported_patches(self):
+        for version in ("2.1.353", "2.1.354", "2.1.357"):
+            with self.subTest(version=version):
+                plan = self.claude_plan(version)
+                self.assertEqual(plan["status"], "READY")
+                self.assertNotIn("untested", " ".join(plan["warnings"]))
+
+    def test_claude_untested_patches_warn_and_convert(self):
+        for version in ("2.1.358", "2.1.999", "2.1.1000"):
+            with self.subTest(version=version):
+                plan = self.claude_plan(version)
+                self.assertEqual(plan["status"], "READY")
+                warnings = " ".join(plan["warnings"])
+                self.assertIn(f"{version} is untested", warnings)
+                self.assertIn("converted file is checked before publishing", warnings)
+        self.assertEqual(self.apply(dest="claude")["status"], "INTEGRITY_VERIFIED")
+        self.assertIn("untested", " ".join(self.plan("claude", "grok")["warnings"]))
+
+    def test_claude_rejects_older_and_other_release_lines(self):
+        for version in ("2.1.352", "2.0.999", "2.2.0", "3.1.356"):
+            with self.subTest(version=version):
+                self.assertEqual(self.claude_plan(version)["status"], "UNSUPPORTED")
+
+    def test_claude_requires_plain_release(self):
+        for version in ("2.1.357-rc.1", "2.1.999-beta", "2.1.357+build"):
+            with self.subTest(version=version):
+                self.assertEqual(self.claude_plan(version)["status"], "UNSUPPORTED")
+
+    def test_grok_rejects_next_patch(self):
+        (self.codex.parent / "grok").write_text("#!/bin/sh\necho grok 2.0.26\n")
+        self.assertEqual(self.plan(dest="grok")["status"], "UNSUPPORTED")
+
+    def test_codex_import_version_is_stable(self):
+        self.apply(dest="claude")
+        with patch.dict(os.environ, FAKE_CODEX_VERSION="codex-cli 0.180.0"):
+            path = Path(self.apply("claude", "codex2")["created_files"][0])
+        header = json.loads(path.read_bytes().splitlines()[0])
+        self.assertEqual(header["payload"]["cli_version"], "0.179.0")
+        self.assertEqual(self.plan("codex2", "claude")["status"], "ALREADY_SYNCED")
+
+    def test_legacy_profile_error_is_version_independent(self):
+        self.apply(dest="claude")
+        self.toml.write_text('profile = "old"\nmodel = "target"\n')
+        plan = self.plan("claude", "codex2")
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        self.assertIn("legacy profile", plan["reasons"][0])
+        self.assertNotRegex(plan["reasons"][0], r"\d+\.\d+\.\d+")
 
     def test_import_settings_and_index_rollback(self):
         self.apply(dest="grok")
@@ -161,6 +224,31 @@ env_key = "NEVER_COPY_THIS"
         self.apply("claude", "codex2")
         self.assertEqual(self.index_row(), ("openai", "target", "high"))
 
+    def test_native_copy_of_import_verifies_before_indexing_and_rolls_back(self):
+        self.apply(dest="claude")
+        self.source.unlink()
+        (self.home1 / self.state.name).write_bytes(self.state.read_bytes())
+        (self.home1 / "config.toml").write_text(
+            'model = "original"\nmodel_reasoning_effort = "low"\n'
+        )
+        self.apply("claude", "codex1")
+        result = self.apply("codex1", "codex2")
+        path = Path(result["created_files"][0])
+        before = path.read_bytes()
+        self.assertIsNone(self.index_row())
+        verification = migration.verify_destination(self.paths, "codex2", SESSION_A)
+        self.assertEqual(verification["status"], "INTEGRITY_VERIFIED")
+        self.assertEqual(self.plan("claude", "codex2")["status"], "ALREADY_SYNCED")
+        self.assertIsNone(self.index_row())
+        self.add_claude("subsequent question")
+        self.assertEqual(self.plan("claude", "codex2")["status"], "FAST_FORWARD")
+        result = self.apply("claude", "codex2")
+        self.assertEqual(result["mode"], "fast_forward")
+        self.assertEqual(self.index_row(), ("openai", "original", "low"))
+        apply_rollback(self.paths, result["migration_id"])
+        self.assertIsNone(self.index_row())
+        self.assertEqual(path.read_bytes(), before)
+
     def test_import_fast_forward_keeps_local_settings(self):
         self.apply(dest="claude")
         self.apply("claude", "codex2")
@@ -246,6 +334,116 @@ env_key = "NEVER_COPY_THIS"
         )
         self.assertEqual(self.snapshot(self.grok), before)
         self.assertNotIn("original answer", json.dumps(self.manifests()))
+
+    def test_claude_import_uses_synthetic_model(self):
+        path = Path(self.apply(dest="claude")["created_files"][0])
+        reply = json.loads(path.read_bytes().splitlines()[-1])
+        self.assertEqual(reply["message"]["model"], "<synthetic>")
+        self.assertIsNone(load_session(self.profile("claude"), SESSION_A).model)
+
+    def test_claude_keeps_last_real_model(self):
+        self.apply(dest="claude")
+        for model in ("first", "last", "imported", "<synthetic>"):
+            message = dict(role="assistant", content="answer", model=model)
+            self.add_claude(None, type="assistant", message=message)
+        self.assertEqual(load_session(self.profile("claude"), SESSION_A).model, "last")
+
+    def test_grok_import_includes_only_workspace_in_user_info(self):
+        path = self.apply(dest="grok")["created_files"][0]
+        with sqlite3.connect(path) as db:
+            root = grok._root(db, grok._item(db, grok.MANIFEST))
+            messages = [json.loads(grok._blob(db, ref)) for k, ref in grok._fields(root) if k == 1]
+            self.assertIsNone(
+                db.execute("SELECT value FROM ItemTable WHERE key='agentHost:turnModel'").fetchone()
+            )
+        expected = f"<user_info>\nWorkspace Path: {self.workspace}\n</user_info>"
+        self.assertEqual(messages[1], dict(role="user", content=expected))
+
+    def test_queued_prompt_round_trip(self):
+        self.apply(dest="claude")
+        self.queue("queued", attachment=dict(origin=dict(kind="human")))
+        self.add_claude(None, type="assistant", message=dict(role="assistant", content="reply"))
+        messages = self.claude_messages()
+        self.assertEqual(
+            [(m.role, m.text) for m in messages[2:]], [("user", "queued"), ("assistant", "reply")]
+        )
+        self.apply("claude", "codex2")
+        self.assertEqual(self.apply("codex2", "claude")["status"], "ALREADY_SYNCED")
+
+    def test_queued_content_list_without_origin(self):
+        self.apply(dest="claude")
+        self.queue(
+            [
+                dict(type="text", text="one"),
+                dict(type="image", text="skip"),
+                dict(type="text", text="two"),
+            ]
+        )
+        self.assertEqual(self.claude_messages()[-1].text, "one\ntwo")
+
+    def test_queued_prompt_timestamp_precedence(self):
+        self.apply(dest="claude")
+        first = "2026-12-20T00:06:00.000Z"
+        second = "2026-12-20T00:07:00.000Z"
+        self.queue("one", timestamp=first, attachment=dict(timestamp=second))
+        self.queue("two", timestamp=None, attachment=dict(timestamp=second))
+        self.queue("three", timestamp=None)
+        self.assertEqual([m.timestamp for m in self.claude_messages()[2:]], [first, second, second])
+
+    def test_first_claude_message_without_timestamp(self):
+        path = Path(self.apply(dest="claude")["created_files"][0])
+        record = json.loads(path.read_bytes().splitlines()[0])
+        del record["timestamp"]
+        path.write_text(json.dumps(record) + "\n")
+        os.utime(path, (1700000000, 1700000000))
+        self.assertEqual(self.claude_messages()[0].timestamp, "2023-11-14T22:13:20.000Z")
+
+    def test_queued_non_prompts_preserve_parent_chain(self):
+        self.apply(dest="claude")
+        for fields in (
+            dict(commandMode="task-notification"),
+            dict(origin=dict(kind="agent")),
+            dict(isMeta=True),
+            dict(type="other"),
+        ):
+            self.queue("excluded", attachment=fields)
+        self.queue("excluded", isMeta=True)
+        self.add_claude("after")
+        self.assertEqual([m.text for m in self.claude_messages()[2:]], ["after"])
+
+    def test_queued_sidechain_is_ignored(self):
+        self.apply(dest="claude")
+        self.queue("side", isSidechain=True)
+        self.assertEqual(len(self.claude_messages()), 2)
+
+    def test_earlier_import_missing_queued_prompt_conflicts_without_changes(self):
+        self.apply(dest="claude")
+        self.queue("queued")
+        self.add_claude(None, type="assistant", message=dict(role="assistant", content="reply"))
+        self.append(self.source, "reply", "agent_message")
+        before = self.source.read_bytes()
+        self.assertEqual(self.plan("claude", "codex1")["status"], "CONFLICT")
+        with self.assertRaises(BlockedError):
+            self.apply("claude", "codex1")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_api_error_preserves_parent_chain_without_reply_text(self):
+        self.apply(dest="claude")
+        self.add_claude(
+            None,
+            type="assistant",
+            message=dict(role="assistant", content="error"),
+            isApiErrorMessage=True,
+        )
+        self.add_claude("retry")
+        self.assertEqual([m.text for m in self.claude_messages()[2:]], ["retry"])
+
+    def test_empty_claude_session_reports_conversation_before_workspace(self):
+        path = Path(self.apply(dest="claude")["created_files"][0])
+        path.write_text("{}\n")
+        plan = self.plan("claude", "grok")
+        self.assertEqual(plan["status"], "UNSUPPORTED")
+        self.assertEqual(plan["reasons"], ["session has no visible conversation"])
 
     def test_claude_native_keeps_tool_bytes_and_detects_divergence(self):
         self.apply(dest="claude")
@@ -337,15 +535,38 @@ env_key = "NEVER_COPY_THIS"
         with self.assertRaises(UsageError):
             self.profile("bad")
 
+    def claude_session(self, **extra):
+        path = self.claude / "sessions" / "live.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(dict(sessionId=SESSION_A, pid=os.getpid(), **extra)))
+        return path
+
+    def test_reused_claude_pid_does_not_block(self):
+        self.claude_session(procStart="0")
+        self.assertEqual(self.plan(dest="claude")["status"], "READY")
+
+    def test_matching_claude_start_with_parentheses_in_process_name(self):
+        data = self.claude_session(procStart="12345").read_bytes()
+        stat = b"1 (name ) with spaces) S " + b"0 " * 18 + b"12345 0"
+        with patch.object(Path, "read_bytes", side_effect=[data, stat]):
+            self.assertTrue(bridge.claude.active(self.claude, SESSION_A))
+
+    def test_unreadable_claude_stat_blocks(self):
+        data = self.claude_session(procStart="0").read_bytes()
+        with patch.object(Path, "read_bytes", side_effect=[data, PermissionError()]):
+            self.assertTrue(bridge.claude.active(self.claude, SESSION_A))
+
+    def test_claude_without_proc_start_uses_live_pid(self):
+        self.claude_session()
+        self.assertEqual(self.plan(dest="claude")["status"], "BLOCKED")
+
     def test_native_locks_and_pending_wal(self):
         with self.writer_lock(self.home1):
             self.assertEqual(self.plan(dest="claude")["status"], "BLOCKED")
             with self.assertRaises(BlockedError):
                 self.apply(dest="claude")
         result = self.apply(dest="claude")
-        active = self.claude / "sessions" / "live.json"
-        active.parent.mkdir()
-        active.write_text(json.dumps(dict(sessionId=SESSION_A, pid=os.getpid())))
+        active = self.claude_session()
         self.assertEqual(self.plan("claude", "grok")["status"], "BLOCKED")
         self.assertEqual(plan_rollback(self.paths, result["migration_id"])["status"], "BLOCKED")
         active.unlink()

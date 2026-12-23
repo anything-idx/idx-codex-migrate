@@ -17,11 +17,16 @@ from ..support import Lab, compress
 class Planning(Lab):
     def test_unsupported_version_is_reported_by_dry_run(self):
         self.add()
-        for version in ("9.9.9", "0.179.0-alpha.1"):
+        for version in ("9.9.9", "0.179.0-alpha.1", "0.180.0-rc.1", "0.180.1"):
             with mock.patch.dict(os.environ, FAKE_CODEX_VERSION=f"codex-cli {version}"):
                 self.assertEqual(self.plan()["status"], "UNSUPPORTED")
                 with self.assertRaisesRegex(UnsupportedError, version):
                     self.apply()
+
+    def test_codex_180_accepts_its_own_sessions(self):
+        self.add(cli_version="0.180.0")
+        with mock.patch.dict(os.environ, FAKE_CODEX_VERSION="codex-cli 0.180.0"):
+            self.assertEqual(self.plan()["status"], "READY")
 
     def test_session_from_newer_codex_is_unsupported(self):
         self.add(cli_version="0.180.0")

@@ -1,7 +1,7 @@
 # Test report
 
-Date: 2026-12-20 to 2026-12-21
-Tool: codex-migrate 0.6.1
+Date: 2026-12-20 to 2026-12-23
+Tool: codex-migrate 0.6.2
 
 ## Commands
 
@@ -16,15 +16,17 @@ The first command runs synthetic tests with temporary homes and skips the native
 
 | Suite | Tests | Result |
 |---|---|---|
-| Unit and CLI | 153 | Passed |
-| Native Codex | 16 | Passed |
-| Native mixed profiles | 6 | Passed |
+| Unit and CLI | 178 | Passed |
+| Native Codex, on 0.179.0 and on 0.180.0 | 16 each | Passed |
+| Native mixed profiles, on 0.179.0 and on 0.180.0 | 12 each | Passed |
 
 ## Mixed resume checks
 
 Two tests use the built-in Codex `openai` provider with `gpt-6.3-astra` and `high` in the destination config. Grok targets a previously initialized home and Claude targets a fresh second home. Both exercise CLI apply and verify, direct app-server `thread/resume`, inspection and a second verify. They check the three values in SQLite before and after resume and in both the response and the returned thread. They also delete the test row and resume again so Codex must rebuild the metadata from the rollout alone. No OpenAI turn is submitted.
 
-The other mixed tests inspect ordered message content in requests received by the mock model. The harness uses Codex 0.179.0, Claude Code 2.1.353 and Grok Build 2.0.25.
+The other mixed tests inspect ordered message content in requests received by the mock model. The harness uses Codex 0.179.0 and 0.180.0, Claude Code 2.1.357 and Grok Build 2.0.25. The mock model records the requested model and answers 404 for a model it does not know.
+
+Five tests resume in the interactive interface without a model option, submit a prompt, and check the screen for model warnings, the requested model and the earlier conversation: Codex → Claude, Claude → Codex, Grok → Codex, Codex → Grok, and a session returned to its original Claude profile. Another test imports a Claude session into one Codex profile, copies it to a second, resumes there and returns to Claude.
 
 | Route | Checked |
 |---|---|
@@ -36,6 +38,12 @@ The other mixed tests inspect ordered message content in requests received by th
 Synthetic cases also cover six repeated mixed loops, branch selection, interrupted replies, two-file rollback after a forced kill, pending WALs, stale backups, changed sources, divergent native tool records and rejected paths.
 
 A separate 0.6.0 synthetic stress run transferred 2,002 messages from Codex A through Claude and Grok to Codex B. It compared every role and text at each hop, including Unicode, repeated replies and embedded Markdown headings, then rolled back the last import and checked that no destination rollout remained.
+
+## Real session check
+
+On 2026-12-23 every session in the local profiles was converted into empty temporary homes, 492 conversions in total. Real profiles were only read. All sessions with a conversation converted, except sessions that were open and three without a leading user message, which Grok imports require. Each converted file was read back and compared with its source. No model was called.
+
+Removing the synthetic model marker, the Grok workspace path, the queued prompt rule, the API error rule or the process start check makes a test fail.
 
 ## Native resume checks
 
@@ -94,6 +102,6 @@ Peak memory is 17 to 20 MB for 0.4.0 and 19 to 23 MB for 0.5.0. It does not grow
 ## Not covered
 
 - Native resume with a real account and the real model service
-- Other Codex CLI versions
+- Codex CLI versions other than 0.179.0 and 0.180.0
 
 Production checks were limited to read-only inspection, discovery and dry-run. All transfer and rollback tests used temporary profiles.

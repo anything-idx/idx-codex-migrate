@@ -7,7 +7,10 @@ from dataclasses import dataclass
 
 from .errors import UnsupportedError
 
-SUPPORTED_VERSIONS = frozenset({"0.179.0"})
+SUPPORTED_VERSIONS = frozenset({"0.179.0", "0.180.0"})
+CLAUDE_MIN = "2.1.353"
+CLAUDE_TESTED = "2.1.357"
+GROK_VERSION = "2.0.25"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?")
 
 
@@ -59,6 +62,33 @@ def version_issue(version: str) -> str | None:
 
 def _release(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.split(r"[-+]", version)[0].split("."))
+
+
+def check_cli_version(tool: str, version: str) -> str | None:
+    if tool == "codex":
+        issue = version_issue(version)
+        if issue:
+            raise UnsupportedError(issue)
+    elif tool == "claude":
+        series, minimum = CLAUDE_MIN.rsplit(".", 1)
+        prefix, _, patch = version.rpartition(".")
+        if (
+            prefix != series
+            or not re.fullmatch(r"[1-9][0-9]*", patch)
+            or int(patch) < int(minimum)
+        ):
+            raise UnsupportedError(
+                f"Claude Code {version} is unsupported; expected {CLAUDE_MIN} or a later "
+                f"{series}.x release"
+            )
+        if _release(version) > _release(CLAUDE_TESTED):
+            return (
+                f"Claude Code {version} is untested. "
+                "The converted file is checked before publishing."
+            )
+    elif tool == "grok" and version != GROK_VERSION:
+        raise UnsupportedError(f"grok {version} is untested; expected {GROK_VERSION}")
+    return None
 
 
 def session_version_issue(created_with: str | None, installed: str) -> str | None:

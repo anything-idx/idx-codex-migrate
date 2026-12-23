@@ -28,7 +28,7 @@ scripts/               install and uninstall
 | `storage.py` | Durable copy, staging, atomic publish |
 | `manifests.py` | Migration IDs, manifests, history, log |
 | `backups.py` | Backup report and pruning |
-| `compatibility.py` | Installed CLI versions and Codex release checks |
+| `compatibility.py` | CLI version detection, exact Codex and Grok releases, Claude patch range and warnings |
 | `stores.py` | Claude and Grok discovery, UUID lookup, file and journal checks |
 | `bridge.py` | Cross-tool and Claude/Grok profile planning, comparison and conversion |
 | `transcript.py` | Ordered role, text and timestamp records plus the Codex reader and encoder |
@@ -47,6 +47,12 @@ One local CLI coordinates adapters for each store. It uses the same migration lo
 3. On apply, build a private copy of the destination and add only the missing suffix. A new Codex rollout includes both model inputs and visible events. Claude chains entries through `parentUuid`. Grok stores model messages and visible turns separately and updates the session root and local metadata.
 4. Read the staged result through the destination adapter and compare every visible message to the source. Check source and destination hashes, back up replacements, record each target before publishing, and verify the final hashes. A failed or interrupted Grok update can be undone using the same manifest even if only one file was published.
 5. A changed destination blocks rollback. Legacy manifests default to Codex. Each backup is checked against the corresponding destination path, including both Grok files sharing one session UUID.
+
+## Claude history and active sessions
+
+Claude stores prompts typed during a reply as `queued_command` attachments. The reader includes prompt text at the attachment's position in the parent chain when the origin is human or absent. It skips task notifications, meta messages and API error text while keeping the links to earlier messages. Sidechains are excluded. A missing record timestamp falls back to the attachment timestamp, then the last timestamp seen. If neither exists, the reader uses the file modification time.
+
+For a matching session ID and live PID, the reader compares `procStart` with field 22 of `/proc/PID/stat`, counting fields after the final `)` of the process name. A mismatch indicates a reused PID. A missing `procStart` or unreadable process status leaves the session blocked while the PID exists.
 
 ## Codex profile data flow
 
@@ -82,7 +88,11 @@ Codex holds an exclusive `flock` on `thread-writer-locks/UUID.lock` while a sess
 
 A new mixed import takes its provider and model from the destination. The writer emits a CLI session header and turn contexts with conservative read-only permissions. It leaves native settings snapshots to Codex. For a fresh home, the installed `codex app-server` creates an empty database in a temporary home with closed input and a minimal environment. Only the checkpointed state database is published. Rollback leaves that shared schema in place.
 
+The generated `session_meta.cli_version` stays at `0.179.0` for both supported Codex releases. It must remain at or below every supported version. The legacy repair check regenerates this header and compares it with the original before allowing a rewrite.
+
 The writer lease covers file publication and the transaction on the session's `threads` row. The manifest stores the previous and selected path, provider, model and effort. Rollback removes a newly inserted row or restores the previous values. A changed selection blocks rollback. File recovery uses the existing backup and hash checks.
+
+After a native copy, `verify` and mixed plans accept a missing `threads` row because Codex can rebuild it on resume, but an existing row must match the rollout path, provider, model and effort.
 
 For the history projection a pure extension needs no change. Codex reads the new records on the next resume. When the replaced file differs before the offset, the tool deletes the rows of that rollout in one transaction and Codex rebuilds them. Codex does not rebuild rows of earlier branches of a reverted or forked session, so the tool copies those rows from the source profile.
 

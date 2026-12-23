@@ -80,7 +80,7 @@ class NativeResume(unittest.TestCase):
             return codex.turns(uuid)
 
     def model_context(self) -> list[str]:
-        texts = message_texts(self.model.requests[-1], "user")
+        texts = message_texts(self.model.requests[-1].items, "user")
         return [text for text in texts if not text.startswith("<")]
 
     def migrate(self, source: str, dest: str, uuid: str) -> dict:
@@ -106,7 +106,8 @@ class NativeResume(unittest.TestCase):
             target = codex.turns(uuid)[position]["id"]
             codex.call("thread/revert", threadId=uuid, beforeTurnId=target)
 
-    def assert_complete(self, name: str, uuid: str, prompts: list[str]) -> None:
+    def assert_complete(self, name: str, uuid: str, prompts: list[str], model="mock-model") -> None:
+        self.assertEqual(self.model.requests[-1].model, model)
         self.assertEqual(self.model_context(), prompts)
         self.assertEqual(self.seen(name, uuid), prompts)
 
@@ -124,7 +125,9 @@ class RoundTrip(NativeResume):
             self.ask(following, uuid, prompts[-1])
             self.assert_complete(following, uuid, prompts)
             outputs = [
-                item for item in self.model.requests[-1] if item["type"] == "function_call_output"
+                item
+                for item in self.model.requests[-1].items
+                if item["type"] == "function_call_output"
             ]
             self.assertEqual(len(outputs), len(prompts))
             self.assertEqual(len(self.rollouts(following)), 1)
@@ -175,7 +178,9 @@ class Divergence(NativeResume):
         self.migrate("B", "A", uuid)
         self.assertEqual(self.seen("A", uuid), ["question 1", "question 2", "question 3"])
         self.ask("A", uuid, "question 4")
-        self.assert_complete("A", uuid, [f"question {number}" for number in range(1, 5)])
+        self.assert_complete(
+            "A", uuid, [f"question {number}" for number in range(1, 5)], model="second-model"
+        )
 
     def test_work_on_both_sides_is_a_conflict(self):
         uuid = self.start("A", "question 1")

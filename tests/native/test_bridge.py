@@ -14,6 +14,9 @@ from codex_migrate.paths import runtime_paths
 
 from .codex import AppServer, write_home
 from .mock_model import MockModel
+from .tui import chat, compact
+
+CLAUDE_DEFAULT = "claude-opus-5-6"
 
 
 @unittest.skipUnless(
@@ -82,7 +85,7 @@ api_key = "synthetic"
         plan = plan_migration(self.paths, dest, source, self.uuid)
         self.assertEqual(plan["status"], "ALREADY_SYNCED", plan)
 
-    def check_context(self, *texts):
+    def check_context(self, model, *texts):
         def matches(req):
             data = json.dumps(req, ensure_ascii=False)
             cursor = 0
@@ -93,9 +96,8 @@ api_key = "synthetic"
                 cursor = pos + len(text)
             return True
 
-        self.assertTrue(
-            any(map(matches, self.model.requests)), [str(x)[-500:] for x in self.model.requests]
-        )
+        found = {req.model for req in self.model.requests if matches(req.items)}
+        self.assertEqual(found, {model}, "unexpected model or missing ordered context")
         self.model.requests.clear()
 
     def check_openai_resume(self, source, dest, home, warm):
@@ -154,21 +156,20 @@ api_key = "synthetic"
         self.check_openai_resume("claude", "codex2", self.codex2, warm=False)
 
     def test_mixed_round_trip(self):
-        with AppServer(self.codex, self.cwd) as server:
-            self.uuid = server.call("thread/start", cwd=str(self.cwd))["thread"]["id"]
-            server.ask(self.uuid, "first codex")
+        self.start_codex()
         self.migrate("codex", "claude", "READY")
         self.model.requests.clear()
         self.ask_claude(self.claude, "second claude")
-        self.check_context("first codex", "answer to first codex", "second claude")
+        self.check_context(CLAUDE_DEFAULT, "first codex", "answer to first codex", "second claude")
         self.migrate("claude", "grok", "READY")
         self.ask_grok("third grok")
-        self.check_context("first codex", "Claude reply", "third grok")
+        self.check_context("mock", "first codex", "Claude reply", "third grok")
         self.migrate("grok", "codex", "FAST_FORWARD")
         with AppServer(self.codex, self.cwd) as server:
             server.call("thread/resume", threadId=self.uuid)
             server.ask(self.uuid, "fourth codex")
         self.check_context(
+            "mock-model",
             "first codex",
             "second claude",
             "Claude reply",
@@ -179,29 +180,35 @@ api_key = "synthetic"
         self.migrate("codex", "grok", "FAST_FORWARD")
         self.ask_grok("fifth grok")
         self.check_context(
-            "first codex", "second claude", "third grok", "fourth codex", "fifth grok"
+            "mock", "first codex", "second claude", "third grok", "fourth codex", "fifth grok"
         )
         self.migrate("grok", "claude", "FAST_FORWARD")
 
         self.ask_claude(self.claude, "sixth claude")
-        self.check_context("fourth codex", "fifth grok", "sixth claude")
+        self.check_context(CLAUDE_DEFAULT, "fourth codex", "fifth grok", "sixth claude")
         self.migrate("claude", "codex", "FAST_FORWARD")
 
-    def ask_claude(self, home, prompt, new=False):
+    def claude_env(self, home):
+        return dict(
+            CLAUDE_CONFIG_DIR=str(home),
+            ANTHROPIC_API_KEY="synthetic",
+            ANTHROPIC_BASE_URL=self.model.url[:-3],
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+        )
+
+    def ask_claude(self, home, prompt, new=False, model=None):
         out = self.invoke(
             [
                 "claude",
                 "--session-id" if new else "--resume",
                 self.uuid,
+                *(["--model", model] if model else []),
                 "--tools",
                 "",
                 "-p",
                 prompt,
             ],
-            CLAUDE_CONFIG_DIR=str(home),
-            ANTHROPIC_API_KEY="synthetic",
-            ANTHROPIC_BASE_URL=self.model.url[:-3],
-            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+            **self.claude_env(home),
         )
         self.assertIn("Claude reply", out)
 
@@ -218,10 +225,14 @@ api_key = "synthetic"
             turns = server.turns(self.uuid)
             self.assertEqual(len(turns), 2, turns)
             server.ask(self.uuid, "fresh codex")
-        self.check_context("seed from claude", "Claude reply", "second profile", "fresh codex")
+        self.check_context(
+            "mock-model", "seed from claude", "Claude reply", "second profile", "fresh codex"
+        )
         self.migrate("codex", "claude2", "FAST_FORWARD")
         self.ask_claude(self.other, "back in claude")
-        self.check_context("seed from claude", "second profile", "fresh codex", "back in claude")
+        self.check_context(
+            CLAUDE_DEFAULT, "seed from claude", "second profile", "fresh codex", "back in claude"
+        )
 
     def ask_grok(self, prompt, new=False):
         result = self.invoke(
@@ -229,9 +240,7 @@ api_key = "synthetic"
                 "grok",
                 "--no-memory",
                 "--no-subagents",
-                "-m",
-                "mock",
-                "-s" if new else "-r",
+                *(["-m", "mock", "-s"] if new else ["-r"]),
                 self.uuid,
                 "-p",
                 prompt,
@@ -239,6 +248,20 @@ api_key = "synthetic"
             GROK_HOME=str(self.grok),
         )
         self.assertIn("Grok reply", result)
+
+    def test_claude_import_resumes_after_native_codex_copy(self):
+        self.uuid = str(uuid.uuid4())
+        self.ask_claude(self.claude, "seed from claude", new=True)
+        self.migrate("claude", "codex", "READY")
+        self.migrate("codex", "codex2", "READY")
+        plan = plan_migration(self.paths, "claude", "codex2", self.uuid)
+        self.assertEqual(plan["status"], "ALREADY_SYNCED")
+        self.model.requests.clear()
+        with AppServer(self.codex2, self.cwd) as server:
+            server.call("thread/resume", threadId=self.uuid)
+            server.ask(self.uuid, "after native copy")
+        self.check_context("mock-model", "seed from claude", "Claude reply", "after native copy")
+        self.migrate("codex2", "claude", "FAST_FORWARD")
 
     def test_native_grok_return_and_export(self):
         self.uuid = str(uuid.uuid4())
@@ -251,12 +274,12 @@ api_key = "synthetic"
             self.assertIn(message, exported)
         self.model.requests.clear()
         self.ask_grok("return grok")
-        self.check_context("origin grok", "from claude", "Claude reply", "return grok")
+        self.check_context("mock", "origin grok", "from claude", "Claude reply", "return grok")
         self.migrate("grok", "codex", "READY")
         with AppServer(self.codex, self.cwd) as server:
             server.call("thread/resume", threadId=self.uuid)
             server.ask(self.uuid, "cold codex")
-        self.check_context("origin grok", "from claude", "return grok", "cold codex")
+        self.check_context("mock-model", "origin grok", "from claude", "return grok", "cold codex")
 
     def test_return_from_an_independently_imported_profile(self):
         with AppServer(self.codex, self.cwd) as server:
@@ -274,7 +297,11 @@ api_key = "synthetic"
             server.call("thread/resume", threadId=self.uuid)
             server.ask(self.uuid, "back at origin")
         self.check_context(
-            "original question", "another question", "independent codex", "back at origin"
+            "mock-model",
+            "original question",
+            "another question",
+            "independent codex",
+            "back at origin",
         )
         self.migrate("codex", "claude2", "READY")
         self.ask_claude(self.other, "independent claude")
@@ -282,10 +309,112 @@ api_key = "synthetic"
         self.model.requests.clear()
         self.ask_claude(self.claude, "last question")
         self.check_context(
+            CLAUDE_DEFAULT,
             "original question",
             "another question",
             "independent codex",
             "back at origin",
             "independent claude",
             "last question",
+        )
+
+    def check_tui(self, args, env, model, reply, *history):
+        self.model.requests.clear()
+        prompt = "nextprompt"
+        ready = "shortcuts" if args[0] == "codex" else history[-1]
+        screen = chat(args, self.cwd, env, ready, prompt, reply)
+        self.check_context(model, *history, prompt)
+        for warning in (
+            "could not be restored",
+            "no matching model",
+            "model not found",
+            "unknown model",
+            "model is not available",
+            "using the default model instead",
+        ):
+            self.assertFalse(compact(warning) in screen, f"{args[0]} displayed {warning}")
+        if compact("opened on") in screen or compact("wasn't recorded") in screen:
+            self.assertEqual(args[0], "grok")
+            self.assertTrue(
+                compact(f"Opened on {model}:") in screen
+                or compact(f"wasn't recorded, so it continues on {model}.") in screen,
+                "Grok notice did not name the default model",
+            )
+
+    def start_codex(self):
+        with AppServer(self.codex, self.cwd) as server:
+            self.uuid = server.call("thread/start", cwd=str(self.cwd))["thread"]["id"]
+            server.ask(self.uuid, "first codex")
+
+    def resume_claude(self, model, *history):
+        path = self.claude / ".claude.json"
+        config = json.loads(path.read_text()) if path.exists() else {}
+        config.update(
+            hasCompletedOnboarding=True,
+            theme="dark",
+            customApiKeyResponses=dict(approved=["synthetic"], rejected=[]),
+        )
+        config.setdefault("projects", {})[str(self.cwd)] = dict(
+            hasTrustDialogAccepted=True, hasCompletedProjectOnboarding=True
+        )
+        path.write_text(json.dumps(config))
+        self.check_tui(
+            ["claude", "--resume", self.uuid],
+            self.claude_env(self.claude),
+            model,
+            "Claude reply",
+            *history,
+        )
+
+    def resume_codex(self, source, *history):
+        self.migrate(source, "codex", "READY")
+        with (self.codex / "config.toml").open("a") as config:
+            config.write(f'\n[projects."{self.cwd}"]\ntrust_level = "trusted"\n')
+        self.check_tui(
+            ["codex", "resume", self.uuid, "--no-daemon"],
+            dict(CODEX_HOME=str(self.codex)),
+            "mock-model",
+            "answer to nextprompt",
+            *history,
+        )
+
+    def test_codex_to_claude_tui(self):
+        self.start_codex()
+        self.migrate("codex", "claude", "READY")
+        self.resume_claude(CLAUDE_DEFAULT, "first codex", "answer to first codex")
+
+    def test_claude_to_codex_tui(self):
+        self.uuid = str(uuid.uuid4())
+        self.ask_claude(self.claude, "seed from claude", new=True)
+        self.resume_codex("claude", "seed from claude", "Claude reply")
+
+    def test_grok_to_codex_tui(self):
+        self.uuid = str(uuid.uuid4())
+        self.ask_grok("origin grok", new=True)
+        self.resume_codex("grok", "origin grok", "Grok reply")
+
+    def test_codex_to_grok_tui(self):
+        self.start_codex()
+        self.migrate("codex", "grok", "READY")
+        self.check_tui(
+            ["grok", "--no-memory", "-r", self.uuid],
+            dict(GROK_HOME=str(self.grok)),
+            "mock",
+            "Grok reply",
+            f"Workspace Path: {self.cwd}",
+            "first codex",
+            "answer to first codex",
+        )
+
+    def test_return_to_claude_tui_keeps_model(self):
+        self.uuid = str(uuid.uuid4())
+        model = "claude-haiku-5-5"
+        self.ask_claude(self.claude, "seed from claude", new=True, model=model)
+        self.migrate("claude", "codex", "READY")
+        with AppServer(self.codex, self.cwd) as server:
+            server.call("thread/resume", threadId=self.uuid)
+            server.ask(self.uuid, "first codex")
+        self.migrate("codex", "claude", "FAST_FORWARD")
+        self.resume_claude(
+            model, "seed from claude", "Claude reply", "first codex", "answer to first codex"
         )

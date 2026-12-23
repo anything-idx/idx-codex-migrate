@@ -1,6 +1,6 @@
 # codex-migrate
 
-Version `0.6.1` transfers a local session between Codex, Claude Code and Grok Build profiles on one machine. The UUID stays the same. Resume in the destination, do more work, then migrate back or continue in another profile.
+Version `0.6.2` transfers a local session between Codex, Claude Code and Grok Build profiles on one machine. The UUID stays the same. Resume in the destination, do more work, then migrate back or continue in another profile.
 
 | Route | What travels |
 |---|---|
@@ -13,9 +13,17 @@ The native rows apply to copies with a shared file history. A session can also t
 
 A mixed transfer writes a native session at the destination. On return it adds only the new messages to that profile's existing session. Earlier native records stay in place. Tool calls and results, attachments, hidden reasoning, account details, system prompts, permissions, checkpoints and subagent files do not transfer between formats. Important results that appear only in tool output should be summarized in the conversation first. Text in messages may itself contain sensitive data.
 
-## Imports into Codex
+Claude prompts typed while a reply is in progress count as user messages in their original order. Claude API error text is excluded. If an earlier release imported a session with either kind of record, a new comparison can report `CONFLICT`. Both profiles stay unchanged in that case.
 
-Set an explicit top-level `model` in the destination home's `config.toml`. New Grok and Claude imports use that model, `model_reasoning_effort` when configured, and `model_provider` (Codex defaults to `openai`). A custom provider needs a matching `[model_providers.NAME]` table. Existing sessions keep their local settings. Python 3.10 needs `tomli` for this route.
+## Which model answers after a transfer?
+
+- **Codex** uses the destination profile's configured model and provider for a new import. An existing session keeps its own settings.
+- **Claude Code** uses the destination default for a new import. A session returning to its original Claude profile keeps its previous model. An earlier import may show a harmless warning once that Claude could not restore the model `imported`. Claude uses the default and you can keep chatting.
+- **Grok Build** opens a new import on the destination profile's default model. On first resume, Grok may say that the session's model was not recorded and name the model it chose. Grok records that choice itself. You can chat normally.
+
+### Imports into Codex
+
+Set an explicit top-level `model` in the destination home's `config.toml`. The importer also reads `model_reasoning_effort` when configured and `model_provider` (Codex defaults to `openai`). A custom provider needs a matching `[model_providers.NAME]` table. Python 3.10 needs `tomli` for this route.
 
 For an untouched 0.6.0 import that fails with an empty provider, close the session and repeat the original migration with `--dry-run`, then `--apply`. A repair is shown as `FAST_FORWARD` with a warning even when no messages were added. The tool checks the old writer's exact record structure and refuses to rewrite a modified or referenced history. The backup and rollback include the previous thread settings.
 
@@ -65,11 +73,11 @@ For Codex ↔ Codex, Codex writes a `thread_settings_applied` record when the mo
 
 ## Compatibility
 
-Migration checks the CLI versions for the selected tools. The tested releases are Codex `0.179.0`, Claude Code `2.1.353` and Grok Build `2.0.25` (unified). See [the storage formats and limits](docs/COMPATIBILITY.md).
+Migration checks the CLI versions for the selected tools. Codex must be `0.179.0` or `0.180.0`. Grok Build must be `2.0.25` (unified). Claude Code accepts plain `2.1.x` releases starting at `2.1.353`. For patches newer than `2.1.357`, the plan warns that the release is untested. Apply checks the converted file before publishing. See [the storage formats and limits](docs/COMPATIBILITY.md).
 
 ### Codex profile transfers
 
-- Codex CLI `0.179.0`
+- Codex CLI `0.179.0` or `0.180.0`
 - Any number of profiles
 - Compacted sessions
 - Sessions whose last turn was interrupted or never finished, as long as no Codex process has them open
@@ -85,7 +93,7 @@ Migration checks the CLI versions for the selected tools. The tested releases ar
 - Forks and reverted sessions with a missing history segment
 - Two Codex profiles that share one database through `sqlite_home`
 
-A successful apply reports `INTEGRITY_VERIFIED` after checking the published hashes. Mixed transfers also check the ordered conversation. New Codex imports check the rollout provider, model and effort against the destination configuration and the thread index. The separate `verify` command checks readability and compares imported Codex metadata with SQLite. Neither command runs a native resume or tests model access.
+A successful apply reports `INTEGRITY_VERIFIED` after checking the published hashes. Mixed transfers also check the ordered conversation. New Codex imports check the rollout provider, model and effort against the destination configuration and the thread index. The separate `verify` command checks readability and accepts a native copy before Codex indexes it, but any existing index row must match the imported rollout's path, provider, model and effort. Neither command runs a native resume or tests model access.
 
 ## Commands
 

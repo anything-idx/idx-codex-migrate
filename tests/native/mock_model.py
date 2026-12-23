@@ -4,6 +4,9 @@ import itertools
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
+
+MODELS = {"mock-model", "second-model", "mock", "claude-opus-5-6", "claude-haiku-5-5"}
 
 USAGE = {
     "input_tokens": 10,
@@ -23,9 +26,14 @@ def message_texts(items: list[dict], role: str) -> list[str]:
     ]
 
 
+class Request(NamedTuple):
+    model: str
+    items: list[dict]
+
+
 class MockModel:
     def __init__(self) -> None:
-        self.requests: list[list[dict]] = []
+        self.requests: list[Request] = []
         self.stalled = threading.Event()
         self.release = threading.Event()
         self._ids = itertools.count(1)
@@ -40,15 +48,21 @@ class MockModel:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                name = body.get("model", "")
+                items = body.get("messages", body.get("input")) or []
+                model.requests.append(Request(name, items))
+                if name not in MODELS:
+                    error = dict(type="not_found_error", code="not_found", message="Unknown model")
+                    self._send("application/json", json.dumps(dict(error=error)).encode(), 404)
+                    return
                 if "messages" in body:
-                    model.requests.append(body["messages"])
-                    self._send("text/event-stream", chat_answer("completions" in self.path))
+                    self._send("text/event-stream", chat_answer("completions" in self.path, name))
                 else:
-                    self._send("text/event-stream", model.answer(body.get("input") or []))
+                    self._send("text/event-stream", model.answer(items))
 
-            def _send(self, kind: str, payload: bytes) -> None:
+            def _send(self, kind: str, payload: bytes, status: int = 200) -> None:
                 try:
-                    self.send_response(200)
+                    self.send_response(status)
                     self.send_header("content-type", kind)
                     self.send_header("content-length", str(len(payload)))
                     self.end_headers()
@@ -70,7 +84,6 @@ class MockModel:
         self._server.server_close()
 
     def answer(self, items: list[dict]) -> bytes:
-        self.requests.append(items)
         number = next(self._ids)
         last = items[-1] if items else {}
         prompt = (message_texts(items, "user") or [""])[-1]
@@ -105,14 +118,14 @@ class MockModel:
         ).encode()
 
 
-def chat_answer(grok: bool) -> bytes:
+def chat_answer(grok: bool, name: str) -> bytes:
     if grok:
         chunks = [
             dict(index=0, delta=dict(role="assistant", content="Grok reply"), finish_reason=None),
             dict(index=0, delta={}, finish_reason="stop"),
         ]
         data = [
-            dict(id="chatcmpl-x", object="chat.completion.chunk", model="mock", choices=[c])
+            dict(id="chatcmpl-x", object="chat.completion.chunk", model=name, choices=[c])
             for c in chunks
         ]
         return ("".join(f"data: {json.dumps(c)}\n\n" for c in data) + "data: [DONE]\n\n").encode()
@@ -123,7 +136,7 @@ def chat_answer(grok: bool) -> bytes:
                 id="msg_mock",
                 type="message",
                 role="assistant",
-                model="claude-sonnet-4-6",
+                model=name,
                 content=[],
                 stop_reason=None,
                 stop_sequence=None,
